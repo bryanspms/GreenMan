@@ -1811,8 +1811,17 @@ class ToolCallResponseTests(unittest.TestCase):
                 "read_file",
                 "view_image",
                 "write_file",
+                "write_files",
             },
             "Run command": {"run_command"},
+            "Coding project": {
+                "list_files",
+                "read_file",
+                "view_image",
+                "write_file",
+                "write_files",
+                "run_command",
+            },
         }
         self.assertEqual(set(TOOL_MODES), set(expected))
         for mode, names in expected.items():
@@ -1834,7 +1843,7 @@ class ToolCallResponseTests(unittest.TestCase):
                     "Workspace files", frozenset({"completion", "tools"})
                 )
             },
-            {"list_files", "read_file", "write_file"},
+            {"list_files", "read_file", "write_file", "write_files"},
         )
         desktop_tools = {
             tool["function"]["name"]

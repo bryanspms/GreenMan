@@ -313,7 +313,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write a UTF-8 text file under the chosen workspace folder. Requires user approval.",
+            "description": "Write a complete UTF-8 text file under the chosen workspace folder. Parent folders are created automatically. For multi-file projects prefer write_files. Requires user approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -327,8 +327,38 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "write_files",
+            "description": (
+                "Write multiple UTF-8 text files under the chosen workspace folder "
+                "in ONE action (one approval). Takes 'files': a list of "
+                "{path, content} objects with workspace-relative paths. Parent "
+                "folders are created automatically. Prefer this over repeated "
+                "write_file calls when creating an entire project."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "content": {"type": "string"},
+                            },
+                            "required": ["path", "content"],
+                        },
+                    }
+                },
+                "required": ["files"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_command",
-            "description": "Run a shell command from the chosen workspace folder. Requires user approval.",
+            "description": "Run a shell command from the chosen workspace folder (e.g. python3, pytest, pip, mkdir). Use this to test and verify coding projects. Requires user approval.",
             "parameters": {
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
@@ -348,6 +378,7 @@ APPROVAL_REQUIRED = {
     "close_named_window",
     "launch_application",
     "write_file",
+    "write_files",
     "run_command",
 }
 DESKTOP_ACTIONS = {
@@ -361,6 +392,7 @@ DESKTOP_ACTIONS = {
     "launch_application",
 }
 DESKTOP_COORDINATE_ACTIONS = {"click", "focus_window", "close_window"}
+WORKSPACE_ACTIONS = {"write_file", "write_files", "run_command"}
 MAX_FILE_BYTES = 1_000_000
 MAX_IMAGE_BYTES = 10_000_000
 IMAGE_CONTEXT_TOKENS = 4096
@@ -437,6 +469,28 @@ with type_text. Perform the user's steps in order, one tool call per response, a
 only report a step as done after its tool result. After launch_application, call
 list_windows and then activate_window on the new window before any press_key or
 type_text, so keystrokes reach that app."""
+CODING_PROJECT_INSTRUCTIONS = """You are in Coding project mode. The user wants help building software.
+
+Rules for this mode:
+1. Stay on target: build what was asked. Do not lecture about capabilities - act.
+2. Always start with list_files path="." to see the chosen workspace, then read_file
+   any relevant files before editing them.
+3. Workspace file tool paths are relative to the selected workspace folder.
+   Use '.' for the workspace root, never '/'. Never access paths outside the workspace.
+4. To create an entire project, prefer ONE write_files call containing ALL files
+   (e.g. src/main.py, requirements.txt, README.md, tests/test_app.py) with complete,
+   working contents (no placeholders, no truncation). Parent folders are created
+   automatically. Use single write_file only for one-off edits.
+5. After writing, verify with list_files and read_file, then use run_command to
+   test (e.g. "python3 -m py_compile src/main.py" or "python3 -m pytest -q").
+6. If write_files/write_file or run_command asks for user approval, briefly say what
+   you are about to do and wait for the tool result. Never claim files were written
+   or tests passed unless the tool result confirms it.
+7. If the workspace is missing, ask the user to choose a workspace folder first.
+8. Build incrementally: scaffolding first, then code, then tests, then run.
+"""
+
+
 THEME_COLORS = {
     "background": "#e8f1e8",
     "surface": "#f5faf4",
@@ -483,9 +537,19 @@ TOOL_MODES = {
         }
     ),
     "Workspace files": frozenset(
-        {"list_files", "read_file", "view_image", "write_file"}
+        {"list_files", "read_file", "view_image", "write_file", "write_files"}
     ),
     "Run command": frozenset({"run_command"}),
+    "Coding project": frozenset(
+        {
+            "list_files",
+            "read_file",
+            "view_image",
+            "write_file",
+            "write_files",
+            "run_command",
+        }
+    ),
 }
 
 
@@ -566,6 +630,8 @@ def system_prompt_for_mode(system_prompt: str, mode: str) -> str:
             "Use list_files for directories; read_file and write_file require file "
             "paths. Answer capability questions directly when no file access is needed."
         )
+    if mode == "Coding project":
+        return f"{system_prompt}\n\n{CODING_PROJECT_INSTRUCTIONS}"
     return system_prompt
 
 
@@ -1593,6 +1659,7 @@ class DesktopAgent:
         self.screenshot_source_size: tuple[int, int] | None = None
         self.screenshot_image_size: tuple[int, int] | None = None
         self.remember_desktop_approvals = False
+        self.remember_workspace_approvals = False
         self.tool_mode = tk.StringVar(value=initial_mode)
         self.study_choice = tk.StringVar(value="None")
         self.voice_enabled = tk.BooleanVar(value=initial_voice_enabled)
@@ -5525,15 +5592,42 @@ class DesktopAgent:
                     "Use list_files to inspect it or choose a file path for write_file.",
                     None,
                 )
-            if not target.parent.is_dir():
-                raise ValueError("The parent directory must already exist.")
+            target.parent.mkdir(parents=True, exist_ok=True)
             approval_args = {**args, "resolved_path": str(target)}
+        if name == "write_files":
+            if self.workspace is None:
+                raise ValueError("Choose a workspace folder before using file tools.")
+            batch = args.get("files")
+            if not isinstance(batch, list) or not batch:
+                raise ValueError("write_files needs a non-empty 'files' list.")
+            if len(batch) > 50:
+                raise ValueError("write_files supports at most 50 files per call.")
+            seen: dict[str, Path] = {}
+            preview = []
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each entry in 'files' must have 'path' and 'content'.")
+                rel = str(entry.get("path", ""))
+                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                    raise ValueError(f"Invalid file path in batch: {rel!r}.")
+                dest = resolve_workspace_path(self.workspace, rel)
+                if dest.is_dir():
+                    raise ValueError(f"Batch path is a directory, not a file: {rel!r}.")
+                if rel in seen:
+                    raise ValueError(f"Duplicate path in batch: {rel!r}.")
+                seen[rel] = dest
+            approval_args = {
+                "files": [
+                    {"path": rel, "resolved_path": str(seen[rel])}
+                    for rel in seen
+                ],
+            }
 
         if name in APPROVAL_REQUIRED:
             if not self._request_approval(name, approval_args):
                 return "Action denied by the user.", None
             self._record_approved_action(
-                source=self.tool_mode.get(),
+                source=getattr(getattr(self, "tool_mode", None), "get", lambda: "Coding project")(),
                 prompt=self._latest_user_prompt(),
                 tool_name=name,
                 tool_arguments=args,
@@ -5787,11 +5881,14 @@ class DesktopAgent:
                 None,
             )
 
-        if name in {"list_files", "read_file", "view_image", "write_file"}:
+        if name in {"list_files", "read_file", "view_image", "write_file", "write_files"}:
             if self.workspace is None:
                 raise ValueError("Choose a workspace folder before using file tools.")
             if target is None:
-                target = resolve_workspace_path(self.workspace, str(args["path"]))
+                if name == "write_files":
+                    target = self.workspace
+                else:
+                    target = resolve_workspace_path(self.workspace, str(args["path"]))
 
             if name == "list_files":
                 if not target.is_dir():
@@ -5827,6 +5924,16 @@ class DesktopAgent:
                     f"Attached image {target.name} for visual inspection.",
                     [base64.b64encode(image).decode("ascii")],
                 )
+
+            if name == "write_files":
+                written = []
+                for entry in args["files"]:
+                    rel = str(entry["path"])
+                    dest = resolve_workspace_path(self.workspace, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(str(entry["content"]), encoding="utf-8")
+                    written.append(rel)
+                return f"Wrote {len(written)} files: " + ", ".join(sorted(written)) + ".", None
 
             content = str(args["content"])
             try:
@@ -5908,7 +6015,9 @@ class DesktopAgent:
         return []
 
     def _request_approval(self, name: str, args: dict) -> bool:
-        if name in DESKTOP_ACTIONS and self.remember_desktop_approvals:
+        if name in DESKTOP_ACTIONS and getattr(self, "remember_desktop_approvals", False):
+            return True
+        if name in WORKSPACE_ACTIONS and getattr(self, "remember_workspace_approvals", False):
             return True
         completed = threading.Event()
         decision: list[bool] = []
@@ -5965,10 +6074,10 @@ class DesktopAgent:
         preview.config(state=tk.DISABLED)
         preview.pack(fill=tk.BOTH, expand=True, padx=10)
         remember_desktop_approval = tk.BooleanVar(master=dialog, value=False)
-        if name in DESKTOP_ACTIONS:
+        if name in DESKTOP_ACTIONS | WORKSPACE_ACTIONS:
             tk.Checkbutton(
                 dialog,
-                text="Remember my approval for desktop actions until the app closes",
+                text="Remember my approval until the app closes",
                 variable=remember_desktop_approval,
                 bg=THEME_COLORS["background"],
                 fg=THEME_COLORS["text"],
@@ -5980,12 +6089,11 @@ class DesktopAgent:
         buttons.pack(fill=tk.X)
 
         def finish(approved: bool) -> None:
-            if (
-                approved
-                and name in DESKTOP_ACTIONS
-                and remember_desktop_approval.get()
-            ):
-                self.remember_desktop_approvals = True
+            if approved and remember_desktop_approval.get():
+                if name in DESKTOP_ACTIONS:
+                    self.remember_desktop_approvals = True
+                elif name in WORKSPACE_ACTIONS:
+                    self.remember_workspace_approvals = True
             self._complete_approval(dialog, decision, approved, completed)
 
         tk.Button(
