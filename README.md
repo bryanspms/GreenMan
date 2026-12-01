@@ -704,7 +704,13 @@ used. Smaller models such as `qwen3-vl:4b-instruct` fit fully on an 8 GB GPU.
 
 | File | Purpose |
 |------|---------|
-| `app.py` | Main window, Ollama chat, tools, approvals, preferences |
+| `app.py` | Application composition, main window, turn coordination, and approvals |
+| `assistant_policy.py` | System prompts, tool schemas, mode policy, and message compaction |
+| `ollama_client.py` | Local Ollama URL validation, model discovery, loading, and errors |
+| `preferences.py` | User preferences, workspace/model restoration, and voice settings |
+| `request_policy.py` | Tool-call detection, request classification, and step tracking |
+| `system_utils.py` | System metrics, image preparation, and screenshot coordinates |
+| `workspace.py` | Workspace path containment and validation |
 | `dataset_recorder.py` | Thread-safe JSONL and screenshot recorder for approved actions |
 | `export_dataset.py` | CLI tool for dataset stats, fine-tuning export, and Ollama evaluation |
 | `chess_game.py` | Standalone Chess game launched from the Play game menu (needs `chess`) |
