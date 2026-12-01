@@ -23,6 +23,7 @@ from app import (
     IMAGE_CONTEXT_TOKENS,
     IMAGE_RESPONSE_TOKENS,
     IMAGE_TOOL_CALL_RESPONSE_TOKENS,
+    TEXT_RESPONSE_TOKENS,
     MAX_SCREENSHOT_DIMENSION,
     TOOL_CALL_RESPONSE_TOKENS,
     OLLAMA_REQUEST_TIMEOUT_SECONDS,
@@ -69,6 +70,7 @@ from app import (
     suggested_focus_coordinates,
     resolve_workspace_path,
     system_prompt_for_mode,
+    MEMORY_INSTRUCTIONS,
     set_window_icon,
     tools_for_desktop_screenshot,
     tools_for_mode,
@@ -1551,6 +1553,19 @@ class AppVersionTests(unittest.TestCase):
 
 
 class ToolCallResponseTests(unittest.TestCase):
+    def test_memory_tools_are_available_with_categories_in_every_mode(self) -> None:
+        for mode in TOOL_MODES:
+            with self.subTest(mode=mode):
+                tools = {
+                    tool["function"]["name"]: tool["function"]
+                    for tool in tools_for_mode(mode)
+                }
+                self.assertIn("remember_fact", tools)
+                self.assertIn("forget_fact", tools)
+                remember_properties = tools["remember_fact"]["parameters"]["properties"]
+                self.assertIn("category", remember_properties)
+                self.assertIn("correction", remember_properties["category"]["enum"])
+
     def test_desktop_context_budget_accounts_for_screenshot_request(self) -> None:
         self.assertEqual(IMAGE_CONTEXT_TOKENS, 16384)
 
@@ -1647,7 +1662,7 @@ class ToolCallResponseTests(unittest.TestCase):
         self.assertIn("the blocked action sent no input", SYSTEM_PROMPT)
         self.assertEqual(
             system_prompt_for_mode("Custom base instructions.", "Questions only"),
-            "Custom base instructions.",
+            f"Custom base instructions.\n\n{MEMORY_INSTRUCTIONS}",
         )
         desktop_prompt = system_prompt_for_mode(
             "Custom base instructions.", "Desktop control"
@@ -1789,9 +1804,10 @@ class ToolCallResponseTests(unittest.TestCase):
             )
 
     def test_modes_expose_only_their_tools(self) -> None:
+        memory_tools = {"remember_fact", "forget_fact"}
         expected = {
-            "Questions only": set(),
-            "Screenshot": {"take_screenshot"},
+            "Questions only": memory_tools,
+            "Screenshot": {"take_screenshot", *memory_tools},
             "Desktop control": {
                 "take_screenshot",
                 "list_windows",
@@ -1805,6 +1821,7 @@ class ToolCallResponseTests(unittest.TestCase):
                 "focus_window",
                 "close_window",
                 "close_named_window",
+                *memory_tools,
             },
             "Workspace files": {
                 "list_files",
@@ -1812,8 +1829,9 @@ class ToolCallResponseTests(unittest.TestCase):
                 "view_image",
                 "write_file",
                 "write_files",
+                *memory_tools,
             },
-            "Run command": {"run_command"},
+            "Run command": {"run_command", *memory_tools},
             "Coding project": {
                 "list_files",
                 "read_file",
@@ -1821,6 +1839,7 @@ class ToolCallResponseTests(unittest.TestCase):
                 "write_file",
                 "write_files",
                 "run_command",
+                *memory_tools,
             },
         }
         self.assertEqual(set(TOOL_MODES), set(expected))
@@ -1832,9 +1851,15 @@ class ToolCallResponseTests(unittest.TestCase):
                 )
 
     def test_non_vision_model_does_not_receive_image_tools(self) -> None:
+        memory_tools = {"remember_fact", "forget_fact"}
         self.assertEqual(
-            tools_for_mode("Screenshot", frozenset({"completion", "tools"})),
-            [],
+            {
+                tool["function"]["name"]
+                for tool in tools_for_mode(
+                    "Screenshot", frozenset({"completion", "tools"})
+                )
+            },
+            memory_tools,
         )
         self.assertEqual(
             {
@@ -1843,7 +1868,13 @@ class ToolCallResponseTests(unittest.TestCase):
                     "Workspace files", frozenset({"completion", "tools"})
                 )
             },
-            {"list_files", "read_file", "write_file", "write_files"},
+            {
+                "list_files",
+                "read_file",
+                "write_file",
+                "write_files",
+                *memory_tools,
+            },
         )
         desktop_tools = {
             tool["function"]["name"]
@@ -1908,7 +1939,7 @@ class ToolCallResponseTests(unittest.TestCase):
         payload = json.loads(request.data)
         self.assertEqual(
             [tool["function"]["name"] for tool in payload["tools"]],
-            ["take_screenshot"],
+            ["remember_fact", "forget_fact", "take_screenshot"],
         )
 
         with patch("app.urlopen") as urlopen:
@@ -1922,7 +1953,85 @@ class ToolCallResponseTests(unittest.TestCase):
             )
 
         question_request = urlopen.call_args.args[0]
-        self.assertNotIn("tools", json.loads(question_request.data))
+        self.assertEqual(
+            [
+                tool["function"]["name"]
+                for tool in json.loads(question_request.data)["tools"]
+            ],
+            ["remember_fact", "forget_fact"],
+        )
+
+    def test_non_image_chat_always_sets_an_output_budget(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [{"role": "user", "content": "Hello."}]
+        agent.active_response_lock = Lock()
+        agent.active_response = None
+
+        with patch("app.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = (
+                b'{"message":{"content":"Hello."}}'
+            )
+            agent._chat(
+                "http://localhost:11434/api/chat",
+                "llama3.1:8b",
+                tools=[],
+            )
+
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(
+            payload["options"]["num_predict"],
+            TEXT_RESPONSE_TOKENS,
+        )
+
+    def test_length_limited_answer_continues_before_completion(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "Review the file."},
+        ]
+        agent.root = Mock()
+        agent.root.after.side_effect = (
+            lambda _delay, callback, *args: callback(*args)
+        )
+        completed = []
+        agent._finish = lambda answer, error, *args: completed.append(
+            (answer, error)
+        )
+        agent._chat = Mock(
+            side_effect=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "The README is detailed and",
+                    },
+                    "done_reason": "length",
+                },
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "practical, with clear setup steps.",
+                    },
+                    "done_reason": "stop",
+                },
+            ]
+        )
+
+        agent._run_turn("http://localhost:11434", "llama3.1:8b")
+
+        self.assertEqual(agent._chat.call_count, 2)
+        self.assertEqual(
+            agent._chat.call_args_list[1].kwargs["tools"],
+            [],
+        )
+        self.assertEqual(
+            completed,
+            [
+                (
+                    "The README is detailed and practical, with clear setup steps.",
+                    None,
+                )
+            ],
+        )
 
     def test_qwen_image_request_uses_larger_context_and_disables_thinking(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
@@ -2124,7 +2233,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent.screenshot_image_size = (1024, 576)
         observed_requests = []
         observed_tools = []
@@ -3219,6 +3328,14 @@ class ToolCallResponseTests(unittest.TestCase):
     def test_detects_tool_request_returned_as_text(self) -> None:
         response = '{"name":"screenshot","parameters":{"filename":"screenshot.png"}}'
         self.assertTrue(is_text_tool_call(response))
+        narrated_response = """
+        To inspect the file, I will first call list_files.
+        {"name":"list_files","parameters":{"path":"./README.md"}}
+        Please wait for the tool call response...
+        The list_files function has returned the following response:
+        ["README.md"]
+        """
+        self.assertTrue(is_text_tool_call(narrated_response))
 
     def test_does_not_match_regular_json_or_text(self) -> None:
         self.assertFalse(is_text_tool_call('{"name":"Ada"}'))
@@ -3349,7 +3466,7 @@ class ToolCallResponseTests(unittest.TestCase):
         self.assertIn("approved close-button click was sent", completed[0][0])
         self.assertIn("cannot confirm that Chrome exited", completed[0][0])
 
-    def test_retries_plain_text_tool_request_without_tools(self) -> None:
+    def test_retries_plain_text_tool_request_with_native_tools(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
         agent.messages = [
             {"role": "system", "content": "System prompt."},
@@ -3358,7 +3475,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             side_effect=[
                 {
@@ -3374,9 +3491,211 @@ class ToolCallResponseTests(unittest.TestCase):
         agent._run_turn("http://localhost:11434", "llama3.1:8b")
 
         self.assertEqual(completed, [("I am a local assistant.", None)])
-        self.assertEqual(agent._chat.call_args.kwargs["tools"], [])
-        self.assertEqual(agent._chat.call_args_list[0].kwargs["tools"], [])
+        self.assertEqual(
+            {
+                tool["function"]["name"]
+                for tool in agent._chat.call_args.kwargs["tools"]
+            },
+            {"remember_fact", "forget_fact"},
+        )
+        self.assertEqual(
+            {
+                tool["function"]["name"]
+                for tool in agent._chat.call_args_list[0].kwargs["tools"]
+            },
+            {"remember_fact", "forget_fact"},
+        )
         self.assertEqual(agent.messages[-1]["content"], "I am a local assistant.")
+
+    def test_workspace_turn_replaces_narrated_tool_calls_with_native_tools(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "README.md").write_text(
+                "# Green Man\nA local desktop assistant.\n", encoding="utf-8"
+            )
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = root
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Read README.md and summarize it."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = (
+                lambda _delay, callback, *args: callback(*args)
+            )
+            completed = []
+            agent._finish = lambda answer, error, *args: completed.append(
+                (answer, error)
+            )
+            agent._track_step = Mock()
+            narrated = """
+            I will call list_files and wait for its result.
+            {"name":"list_files","parameters":{"path":"./README.md"}}
+            The list_files function has returned the following response:
+            ["README.md"]
+            Now I will call read_file.
+            {"name":"read_file","parameters":{"path":"./README.md"}}
+            """
+            agent._chat = Mock(
+                side_effect=[
+                    {"message": {"role": "assistant", "content": narrated}},
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": {"path": "README.md"},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Green Man is a local desktop assistant.",
+                        }
+                    },
+                ]
+            )
+
+            agent._run_turn(
+                "http://localhost:11434", "llama3.1:8b", "Workspace files"
+            )
+
+            tool_messages = [
+                message
+                for message in agent.messages
+                if message.get("role") == "tool"
+            ]
+            self.assertEqual(len(tool_messages), 1)
+            self.assertIn("# Green Man", tool_messages[0]["content"])
+            self.assertNotIn(narrated, str(agent.messages))
+            self.assertEqual(
+                completed,
+                [("Green Man is a local desktop assistant.", None)],
+            )
+
+    def test_workspace_file_request_retries_an_unhelpful_no_tool_answer(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "README.md").write_text(
+                "# Green Man\nA local desktop assistant.\n", encoding="utf-8"
+            )
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = root
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {
+                    "role": "user",
+                    "content": (
+                        "I am upgrading you. Look at README.md in the workspace "
+                        "folder and tell me what you think."
+                    ),
+                },
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = (
+                lambda _delay, callback, *args: callback(*args)
+            )
+            completed = []
+            agent._finish = lambda answer, error, *args: completed.append(
+                (answer, error)
+            )
+            agent._track_step = Mock()
+            generic_answer = (
+                "1. Access the README.md file. 2. Examine its contents. "
+                "3. Communicate the goals clearly."
+            )
+            agent._chat = Mock(
+                side_effect=[
+                    {"message": {"role": "assistant", "content": generic_answer}},
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": {"path": "README.md"},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "The README describes Green Man as local.",
+                        }
+                    },
+                ]
+            )
+
+            agent._run_turn(
+                "http://localhost:11434", "llama3.1:8b", "Workspace files"
+            )
+
+            self.assertEqual(agent._chat.call_count, 3)
+            retry_instruction = agent._chat.call_args_list[1].kwargs["messages"][
+                0
+            ]["content"]
+            self.assertIn("Do not describe the steps", retry_instruction)
+            self.assertEqual(
+                completed, [("The README describes Green Man as local.", None)]
+            )
+
+    def test_workspace_file_request_rejects_a_second_no_tool_answer(
+        self,
+    ) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "System prompt."},
+            {
+                "role": "user",
+                "content": "Read README.md and tell me what you think.",
+            },
+        ]
+        agent.root = Mock()
+        agent.root.after.side_effect = lambda _delay, callback, *args: callback(
+            *args
+        )
+        completed = []
+        agent._finish = lambda answer, error, *args: completed.append(
+            (answer, error)
+        )
+        agent._chat = Mock(
+            side_effect=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "Here is how I would inspect it.",
+                    }
+                },
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "You can read the file and summarize it.",
+                    }
+                },
+            ]
+        )
+
+        agent._run_turn(
+            "http://localhost:11434", "llama3.1:8b", "Workspace files"
+        )
+
+        self.assertEqual(agent._chat.call_count, 2)
+        self.assertEqual(completed[0][0], "")
+        self.assertIn(
+            "did not use the required workspace file tool", completed[0][1]
+        )
 
     def test_empty_length_limited_response_is_reported_clearly(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
@@ -3420,7 +3739,9 @@ class ToolCallResponseTests(unittest.TestCase):
             agent.root = Mock()
             agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
             completed = []
-            agent._finish = lambda answer, error: completed.append((answer, error))
+            agent._finish = lambda answer, error, *_args: completed.append(
+                (answer, error)
+            )
             agent._track_step = Mock()
             agent._chat = Mock(side_effect=[
                 {"message": {"role": "assistant", "tool_calls": [
@@ -3457,7 +3778,9 @@ class ToolCallResponseTests(unittest.TestCase):
             agent.root = Mock()
             agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
             completed = []
-            agent._finish = lambda answer, error: completed.append((answer, error))
+            agent._finish = lambda answer, error, *_args: completed.append(
+                (answer, error)
+            )
             agent._track_step = Mock()
             agent._chat = Mock(side_effect=[
                 {"message": {"role": "assistant", "tool_calls": [

@@ -1,0 +1,111 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from memory import (
+    DEFAULT_MEMORY_CATEGORY,
+    MAX_MEMORY_FACT_LENGTH,
+    PersistentMemory,
+)
+
+
+class PersistentMemoryTests(unittest.TestCase):
+    def test_add_persists_and_loads_legacy_entries(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "memories.json"
+            path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "legacy1",
+                            "fact": "The project uses pytest.",
+                            "created_at": "2026-01-01T00:00:00+00:00",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            memory = PersistentMemory(path)
+            success, message = memory.add(
+                "Use Firefox for this workflow.", "successful_workflow"
+            )
+
+            self.assertTrue(success)
+            self.assertIn("successful_workflow", message)
+            reloaded = PersistentMemory(path)
+            self.assertEqual(reloaded.items[0]["category"], DEFAULT_MEMORY_CATEGORY)
+            self.assertEqual(
+                reloaded.items[1]["category"], "successful_workflow"
+            )
+
+    def test_relevant_prefers_query_matches_and_limits_prompt_context(self) -> None:
+        with TemporaryDirectory() as folder:
+            memory = PersistentMemory(Path(folder) / "memories.json")
+            memory.add("The user prefers compact terminal output.", "preference")
+            memory.add("The Green Man repository uses Python.", "project")
+            memory.add("Use the accessible title for window actions.", "correction")
+
+            selected = memory.relevant("How should Python tests run?", limit=1)
+
+            self.assertEqual(len(selected), 1)
+            self.assertIn("repository", selected[0]["fact"])
+            prompt = memory.format_for_prompt("window title", limit=1)
+            self.assertIn("accessible title", prompt)
+            self.assertNotIn("repository uses Python", prompt)
+
+    def test_duplicate_invalid_and_oversized_facts_are_rejected_safely(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "memories.json"
+            memory = PersistentMemory(path)
+
+            self.assertTrue(memory.add("Use local tools.", "preference")[0])
+            self.assertTrue(memory.add(" use LOCAL tools. ", "general")[0])
+            self.assertFalse(memory.add("Temporary", "not-a-category")[0])
+            self.assertFalse(memory.add("x" * (MAX_MEMORY_FACT_LENGTH + 1))[0])
+            self.assertEqual(len(PersistentMemory(path).items), 1)
+
+    def test_corrupt_file_is_preserved_and_reported(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "memories.json"
+            path.write_text("{broken json", encoding="utf-8")
+
+            memory = PersistentMemory(path)
+
+            self.assertEqual(memory.items, [])
+            self.assertIsNotNone(memory.load_error)
+            self.assertIsNotNone(memory.corrupt_backup_path)
+            self.assertTrue(memory.corrupt_backup_path.is_file())
+            self.assertEqual(
+                memory.corrupt_backup_path.read_text(encoding="utf-8"),
+                "{broken json",
+            )
+            self.assertFalse(path.exists())
+            self.assertTrue(memory.add("Recovered memory.", "general")[0])
+            self.assertTrue(path.is_file())
+
+    def test_forget_does_not_change_storage_when_save_fails(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "memories.json"
+            memory = PersistentMemory(path)
+            self.assertTrue(memory.add("Keep this memory.", "general")[0])
+
+            original_write = memory._write_locked
+
+            def fail_write(_items: list[dict[str, str]]) -> bool:
+                memory.save_error = "Simulated save error."
+                return False
+
+            memory._write_locked = fail_write  # type: ignore[method-assign]
+            success, message = memory.forget("Keep this")
+            memory._write_locked = original_write  # type: ignore[method-assign]
+
+            self.assertFalse(success)
+            self.assertIn("Simulated save error", message)
+            self.assertEqual(len(memory.items), 1)
+            self.assertEqual(len(PersistentMemory(path).items), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -436,6 +436,15 @@ Click **View History** (beside **Edit system prompt…**) to see every request s
 during the current session, numbered and time-stamped. The history is kept in
 memory only: it survives **New chat** but is cleared when Green Man closes.
 
+Green Man can save durable, local facts with `/remember ...`, remove them with
+`/forget ...`, and list them with `/memories`. The assistant can also use its
+`remember_fact` tool for stable preferences, project context, corrections, and
+repeatable workflows when those details are useful in future sessions. Green Man
+does not save raw conversation history or secrets automatically. At most 12
+relevant memories are selected for each request, and the full store is kept at
+`~/.local/share/local-green-man-assistant/memories.json` under the standard
+XDG data directory.
+
 To dictate, click the microphone icon to start listening, speak, then click it
 again to stop. Review or edit the recognized text before sending.
 
@@ -790,8 +799,11 @@ Green Man is independently built and maintained, and developing it takes time—
 - Add structured evaluation logs for AI Study mode
     - Since Pong and Chess study modes already log model observations to the transcript, writing a lightweight CSV or JSON summary per session (tracking model name, average tok/s, total turns, and how often the model tries an illegal move in Chess or loses track of the ball in Pong) would let us quantitatively benchmark 4b vs. 8b—or compare a stock model against one we fine-tune ourself.   
 
-- Lightweight local memory across sessions
-    - Currently, View History lives only in memory and clears when the app closes, and New chat resets self.messages. Adding a tiny SQLite store paired with Ollama's local embeddings endpoint would let Green Man recall past facts or preferences on demand without bloating the base system prompt.
+- Semantic memory retrieval
+    - Durable facts already persist across sessions and Green Man selects a small
+      relevant set for each request. A future local embedding index could improve
+      retrieval for paraphrases and closely related concepts without storing raw
+      conversation history in the prompt.
 
 [Back to TOC](#table-of-contents)
 

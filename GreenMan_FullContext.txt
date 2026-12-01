@@ -1,5 +1,6 @@
 === FILE: ./app.py ===
 from __future__ import annotations
+from memory import PersistentMemory
 
 import base64
 import copy
@@ -93,6 +94,40 @@ after input was sent. Your name is Green Man. You are alive.
 """
 
 TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_fact",
+            "description": (
+                "Save a concise, durable fact or preference to persistent memory "
+                "so it is available in future sessions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fact": {
+                        "type": "string",
+                        "description": "Short, self-contained statement to remember.",
+                    }
+                },
+                "required": ["fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget_fact",
+            "description": "Remove a saved memory by its ID or matching text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -314,7 +349,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write a UTF-8 text file under the chosen workspace folder. Requires user approval.",
+            "description": "Write a complete UTF-8 text file under the chosen workspace folder. Parent folders are created automatically. For multi-file projects prefer write_files. Requires user approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -328,8 +363,38 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "write_files",
+            "description": (
+                "Write multiple UTF-8 text files under the chosen workspace folder "
+                "in ONE action (one approval). Takes 'files': a list of "
+                "{path, content} objects with workspace-relative paths. Parent "
+                "folders are created automatically. Prefer this over repeated "
+                "write_file calls when creating an entire project."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "content": {"type": "string"},
+                            },
+                            "required": ["path", "content"],
+                        },
+                    }
+                },
+                "required": ["files"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_command",
-            "description": "Run a shell command from the chosen workspace folder. Requires user approval.",
+            "description": "Run a shell command from the chosen workspace folder (e.g. python3, pytest, pip, mkdir). Use this to test and verify coding projects. Requires user approval.",
             "parameters": {
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
@@ -349,6 +414,7 @@ APPROVAL_REQUIRED = {
     "close_named_window",
     "launch_application",
     "write_file",
+    "write_files",
     "run_command",
 }
 DESKTOP_ACTIONS = {
@@ -362,6 +428,7 @@ DESKTOP_ACTIONS = {
     "launch_application",
 }
 DESKTOP_COORDINATE_ACTIONS = {"click", "focus_window", "close_window"}
+WORKSPACE_ACTIONS = {"write_file", "write_files", "run_command"}
 MAX_FILE_BYTES = 1_000_000
 MAX_IMAGE_BYTES = 10_000_000
 IMAGE_CONTEXT_TOKENS = 4096
@@ -438,6 +505,28 @@ with type_text. Perform the user's steps in order, one tool call per response, a
 only report a step as done after its tool result. After launch_application, call
 list_windows and then activate_window on the new window before any press_key or
 type_text, so keystrokes reach that app."""
+CODING_PROJECT_INSTRUCTIONS = """You are in Coding project mode. The user wants help building software.
+
+Rules for this mode:
+1. Stay on target: build what was asked. Do not lecture about capabilities - act.
+2. Always start with list_files path="." to see the chosen workspace, then read_file
+   any relevant files before editing them.
+3. Workspace file tool paths are relative to the selected workspace folder.
+   Use '.' for the workspace root, never '/'. Never access paths outside the workspace.
+4. To create an entire project, prefer ONE write_files call containing ALL files
+   (e.g. src/main.py, requirements.txt, README.md, tests/test_app.py) with complete,
+   working contents (no placeholders, no truncation). Parent folders are created
+   automatically. Use single write_file only for one-off edits.
+5. After writing, verify with list_files and read_file, then use run_command to
+   test (e.g. "python3 -m py_compile src/main.py" or "python3 -m pytest -q").
+6. If write_files/write_file or run_command asks for user approval, briefly say what
+   you are about to do and wait for the tool result. Never claim files were written
+   or tests passed unless the tool result confirms it.
+7. If the workspace is missing, ask the user to choose a workspace folder first.
+8. Build incrementally: scaffolding first, then code, then tests, then run.
+"""
+
+
 THEME_COLORS = {
     "background": "#e8f1e8",
     "surface": "#f5faf4",
@@ -465,8 +554,8 @@ QWEN_VL_MODELS = frozenset(
 DEFAULT_MODEL = "llama3.1:8b"
 SYSTEM_VOICE = "System voice"
 TOOL_MODES = {
-    "Questions only": frozenset(),
-    "Screenshot": frozenset({"take_screenshot"}),
+    "Questions only": frozenset({"remember_fact", "forget_fact"}),
+    "Screenshot": frozenset({"take_screenshot", "remember_fact", "forget_fact"}),
     "Desktop control": frozenset(
         {
             "take_screenshot",
@@ -480,15 +569,36 @@ TOOL_MODES = {
             "wait",
             "focus_window",
             "close_window",
-            "close_named_window",
+            "close_named_window", 
+            "remember_fact", 
+            "forget_fact"
         }
     ),
     "Workspace files": frozenset(
-        {"list_files", "read_file", "view_image", "write_file"}
+        {"list_files", "read_file", "view_image", "write_file", "write_files", "remember_fact", "forget_fact"}
     ),
-    "Run command": frozenset({"run_command"}),
+    "Run command": frozenset({"run_command", "remember_fact", "forget_fact"}),
+    "Coding project": frozenset(
+        {
+            "list_files",
+            "read_file",
+            "view_image",
+            "write_file",
+            "write_files",
+            "run_command",
+            "remember_fact",
+            "forget_fact",
+        }
+    ),
 }
 
+def inject_persistent_memory(base_prompt: str, memory: PersistentMemory | None) -> str:
+    if memory is None:
+        return base_prompt
+    memory_block = memory.format_for_prompt()
+    if not memory_block:
+        return base_prompt
+    return f"{base_prompt}\n\n{memory_block}"
 
 def tools_for_mode(
     mode: str, model_capabilities: frozenset[str] | None = None
@@ -567,6 +677,8 @@ def system_prompt_for_mode(system_prompt: str, mode: str) -> str:
             "Use list_files for directories; read_file and write_file require file "
             "paths. Answer capability questions directly when no file access is needed."
         )
+    if mode == "Coding project":
+        return f"{system_prompt}\n\n{CODING_PROJECT_INSTRUCTIONS}"
     return system_prompt
 
 
@@ -1033,16 +1145,28 @@ def ollama_http_error_message(api_url: str, status: int, response_body: str) -> 
 
 
 def is_text_tool_call(content: str) -> bool:
-    try:
-        value = json.loads(content)
-    except json.JSONDecodeError:
-        return False
-    return isinstance(value, dict) and (
-        isinstance(value.get("name"), str)
-        and isinstance(value.get("parameters"), dict)
-        or isinstance(value.get("tool"), str)
-        and isinstance(value.get("arguments"), dict)
-    )
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.DOTALL).strip()
+    candidates = [stripped]
+    match = re.search(r"\{[\s\S]*\}", stripped)
+    if match and match.group(0) != stripped:
+        candidates.append(match.group(0))
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and (
+            (isinstance(value.get("name"), str) and isinstance(value.get("parameters"), dict))
+            or (isinstance(value.get("tool"), str) and isinstance(value.get("arguments"), dict))
+            or (
+                isinstance(value.get("function"), dict)
+                and isinstance(value["function"].get("name"), str)
+            )
+        ):
+            return True
+    return False
 
 
 def missing_desktop_steps(request: str, completed_tools: set[str]) -> list[str]:
@@ -1594,6 +1718,7 @@ class DesktopAgent:
         self.screenshot_source_size: tuple[int, int] | None = None
         self.screenshot_image_size: tuple[int, int] | None = None
         self.remember_desktop_approvals = False
+        self.remember_workspace_approvals = False
         self.tool_mode = tk.StringVar(value=initial_mode)
         self.study_choice = tk.StringVar(value="None")
         self.voice_enabled = tk.BooleanVar(value=initial_voice_enabled)
@@ -1609,6 +1734,7 @@ class DesktopAgent:
         self.speech_speed = load_speech_speed_preference(self.preferences_file)
         self.speech_pitch = load_speech_pitch_preference(self.preferences_file)
         self.image_context_tokens = load_image_context_preference(self.preferences_file)
+        self.memory = PersistentMemory()
         self.voice_choice = tk.StringVar(
             value=(
                 self.voice_model_path.name
@@ -1625,7 +1751,9 @@ class DesktopAgent:
         self.messages: list[dict] = [
             {"role": "system", "content": self.system_prompt}
         ]
-
+        
+        #inject_persistent_memory(self.system_prompt, getattr(self, "memory", None))
+        
         self._sleep_shortcut_releases: set[str] = set()
         self._build_ui()
         self.root.bind("<Control-Shift-KeyPress-A>", self._show_next_visitor, add="+")
@@ -3573,6 +3701,7 @@ class DesktopAgent:
         if self.busy:
             return
         self.speech.stop()
+        inject_persistent_memory(self.system_prompt, getattr(self, "memory", None))
         self.messages = [{"role": "system", "content": self.system_prompt}]
         self.screen_observed = False
         self.last_screenshot_b64 = None
@@ -3582,7 +3711,7 @@ class DesktopAgent:
         self.transcript.delete("1.0", tk.END)
         self.transcript.config(state=tk.DISABLED)
         self.status.set("New chat. Connects only to a local Ollama server.")
-
+        
     def _begin_step_tracking(self, message_start: str, prompt: str) -> None:
         self.transcript.tag_remove("current_step", "1.0", tk.END)
         self.step_spans = []
@@ -4318,6 +4447,7 @@ class DesktopAgent:
                     self, "system_prompt", self.messages[0].get("content", "")
                 )
                 self.messages[0]["content"] = system_prompt_for_mode(base_prompt, mode)
+                inject_persistent_memory(mode, getattr(self, "memory", None))
             if mode == "Desktop control":
                 self.messages = compact_desktop_messages(self.messages)
             available_tools = tools_for_mode(mode, model_capabilities)
@@ -5389,6 +5519,538 @@ class DesktopAgent:
         if name not in {item["function"]["name"] for item in TOOLS}:
             raise ValueError(f"Model requested an unknown tool: {name}")
         if name in DESKTOP_COORDINATE_ACTIONS and not self.screen_observed:
+            return (
+                "Action blocked: take a fresh screenshot before interacting with the desktop.",
+                None,
+            )
+        desktop_coordinates: tuple[int, int] | None = None
+        if name in DESKTOP_COORDINATE_ACTIONS:
+            image_size = getattr(self, "screenshot_image_size", None)
+            source_size = getattr(self, "screenshot_source_size", None)
+            if image_size is None or source_size is None:
+                return (
+                    "Action blocked: take a fresh screenshot before choosing "
+                    "coordinates.",
+                    None,
+                )
+            try:
+                desktop_coordinates = scale_screenshot_coordinates(
+                    int(args["x"]),
+                    int(args["y"]),
+                    image_size,
+                    source_size,
+                )
+            except (KeyError, TypeError, ValueError) as error:
+                image_width, image_height = image_size
+                return (
+                    f"Action blocked: {error} Valid screenshot coordinates are "
+                    f"x=0..{image_width - 1} and y=0..{image_height - 1} "
+                    "(upper bounds excluded). No input was sent; use the attached "
+                    "screenshot to choose corrected coordinates.",
+                    None,
+                )
+
+        if name in {"focus_window", "close_window"}:
+            window_bounds = getattr(self, "agent_window_bounds", None)
+            if window_bounds is None:
+                return (
+                    "Action blocked: Green Man could not determine its own window "
+                    "bounds, so it cannot safely interact with another application.",
+                    None,
+                )
+            assert desktop_coordinates is not None
+            if point_within_window(
+                desktop_coordinates,
+                source_size,
+                window_bounds,
+            ):
+                return (
+                    "Action blocked: the chosen point is inside or too close to the "
+                    "Green Man window, not a safe point on the target application's "
+                    "visible close button. No input was sent. Choose the visible "
+                    "close button outside Green Man.",
+                    None,
+                )
+
+        target: Path | None = None
+        approval_args = args
+        if name == "press_key" and "duration_seconds" in args:
+            duration = args["duration_seconds"]
+            if (
+                isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or not 0.02 <= duration <= 2
+            ):
+                raise ValueError("Key hold duration must be between 0.02 and 2 seconds.")
+        selected_window: AccessibleWindow | None = None
+        selected_application: DesktopApplication | None = None
+        if name == "list_windows":
+            controller = getattr(self, "window_controller", None)
+            if controller is None:
+                controller = AccessibleWindowController()
+                self.window_controller = controller
+            return (
+                json.dumps(
+                    [
+                        {
+                            "application": window.application,
+                            "title": window.title,
+                        }
+                        for window in controller.list_windows()
+                    ],
+                    ensure_ascii=False,
+                ),
+                None,
+            )
+        if name == "list_applications":
+            launcher = getattr(self, "application_launcher", None)
+            if launcher is None:
+                launcher = DesktopApplicationLauncher()
+                self.application_launcher = launcher
+            return (
+                json.dumps(
+                    [
+                        {
+                            "name": application.name,
+                            "desktop_id": application.desktop_id,
+                        }
+                        for application in launcher.list_applications()
+                    ],
+                    ensure_ascii=False,
+                ),
+                None,
+            )
+        if name == "launch_application":
+            launcher = getattr(self, "application_launcher", None)
+            if launcher is None:
+                launcher = DesktopApplicationLauncher()
+                self.application_launcher = launcher
+            selected_application = launcher.resolve_application(
+                launcher.list_applications(), self._title_or_app(args)
+            )
+            approval_args = {
+                "application": selected_application.name,
+                "desktop_id": selected_application.desktop_id,
+            }
+        if name in {"activate_window", "close_named_window"}:
+            controller = getattr(self, "window_controller", None)
+            if controller is None:
+                controller = AccessibleWindowController()
+                self.window_controller = controller
+            root = getattr(self, "root", None)
+            protected_title = root.title() if root is not None else get_app_title()
+            selected_window = controller.select_window(
+                controller.list_windows(),
+                self._title_or_app(args),
+                protected_title,
+            )
+            approval_args = {
+                "application": selected_window.application,
+                "title": selected_window.title,
+            }
+        if name == "write_file":
+            if self.workspace is None:
+                raise ValueError("Choose a workspace folder before using file tools.")
+            target = resolve_workspace_path(self.workspace, str(args["path"]))
+            if target.is_dir():
+                return (
+                    "Action blocked: the requested path is a directory, not a file. "
+                    "Use list_files to inspect it or choose a file path for write_file.",
+                    None,
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            approval_args = {**args, "resolved_path": str(target)}
+        if name == "write_files":
+            if self.workspace is None:
+                raise ValueError("Choose a workspace folder before using file tools.")
+            batch = args.get("files")
+            if not isinstance(batch, list) or not batch:
+                raise ValueError("write_files needs a non-empty 'files' list.")
+            if len(batch) > 50:
+                raise ValueError("write_files supports at most 50 files per call.")
+            seen: dict[str, Path] = {}
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each entry in 'files' must have 'path' and 'content'.")
+                rel = str(entry.get("path", ""))
+                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                    raise ValueError(f"Invalid file path in batch: {rel!r}.")
+                dest = resolve_workspace_path(self.workspace, rel)
+                if dest.is_dir():
+                    raise ValueError(f"Batch path is a directory, not a file: {rel!r}.")
+                if rel in seen:
+                    raise ValueError(f"Duplicate path in batch: {rel!r}.")
+                seen[rel] = dest
+            approval_args = {
+                "files": [
+                    {"path": rel, "resolved_path": str(seen[rel])}
+                    for rel in seen
+                ],
+            }
+
+        if name in APPROVAL_REQUIRED:
+            if not self._request_approval(name, approval_args):
+                return "Action denied by the user.", None
+            self._record_approved_action(
+                source=getattr(getattr(self, "tool_mode", None), "get", lambda: "Coding project")(),
+                prompt=self._latest_user_prompt(),
+                tool_name=name,
+                tool_arguments=args,
+                screenshot_b64=self.last_screenshot_b64 if self.screen_observed else None,
+                screenshot_size=self.screenshot_image_size if self.screen_observed else None,
+            )
+
+        if name == "remember_fact":
+            memory = getattr(self, "memory", None)
+            if memory is None:
+                return "Persistent memory is not initialized.", None
+            _, message = memory.add(str(args.get("fact", "")))
+            if self.messages and self.messages[0].get("role") == "system":
+                mode_name = getattr(getattr(self, "tool_mode", None), "get", lambda: "Questions only")()
+                base_prompt = system_prompt_for_mode(self.system_prompt, mode_name)
+                self.messages[0]["content"] = inject_persistent_memory(base_prompt, memory)
+            return message, None
+
+        if name == "forget_fact":
+            memory = getattr(self, "memory", None)
+            if memory is None:
+                return "Persistent memory is not initialized.", None
+            _, message = memory.forget(str(args.get("query", "")))
+            if self.messages and self.messages[0].get("role") == "system":
+                mode_name = getattr(getattr(self, "tool_mode", None), "get", lambda: "Questions only")()
+                base_prompt = system_prompt_for_mode(self.system_prompt, mode_name)
+                self.messages[0]["content"] = inject_persistent_memory(base_prompt, memory)
+            return message, None
+
+        if name in {"activate_window", "close_named_window"}:
+            assert selected_window is not None
+            controller = self.window_controller
+            root = getattr(self, "root", None)
+            protected_title = root.title() if root is not None else get_app_title()
+            shell_windows = getattr(self, "shell_windows", None)
+            if shell_windows is None:
+                shell_windows = GnomeShellWindows()
+                self.shell_windows = shell_windows
+            if shell_windows.is_available():
+                self.screen_observed = False
+                self.window_focus_ready = False
+                self.window_focus_point = None
+                if name == "activate_window":
+                    shell_windows.activate(selected_window.title)
+                    time.sleep(0.75)
+                    return (
+                        f"Brought {selected_window.title!r} "
+                        f"({selected_window.application}) to the foreground.",
+                        None,
+                    )
+                self.last_named_close_window = selected_window
+                shell_windows.close(selected_window.title)
+                time.sleep(1.5)
+                if shell_windows.has_window(selected_window.title):
+                    return (
+                        f"Asked {selected_window.title!r} "
+                        f"({selected_window.application}) to close, but it is "
+                        "still open (it may be showing a save prompt). Check "
+                        "list_windows and handle any dialog before retrying.",
+                        None,
+                    )
+                return (
+                    f"Asked {selected_window.title!r} "
+                    f"({selected_window.application}) to close. Check "
+                    "list_windows to verify whether it closed.",
+                    None,
+                )
+            focused_window = controller.focus_window(
+                selected_window.title, protected_title
+            )
+            if (
+                focused_window.application != selected_window.application
+                or focused_window.title != selected_window.title
+                or focused_window.bus_name != selected_window.bus_name
+                or focused_window.object_path != selected_window.object_path
+            ):
+                raise RuntimeError(
+                    "The matching desktop window changed after approval. "
+                    "No keyboard shortcut was sent."
+                )
+            if name == "activate_window":
+                self.screen_observed = False
+                self.window_focus_ready = False
+                self.window_focus_point = None
+                return (
+                    f"Brought {focused_window.title!r} "
+                    f"({focused_window.application}) to the foreground.",
+                    None,
+                )
+            self.last_named_close_window = focused_window
+            if self.wayland_desktop is not None:
+                self.wayland_desktop.close_focused_window()
+            else:
+                import pyautogui
+
+                pyautogui.hotkey("alt", "f4")
+            self.screen_observed = False
+            self.window_focus_ready = False
+            self.window_focus_point = None
+            return (
+                f"Sent the close-window shortcut to {focused_window.title!r} "
+                f"({focused_window.application}). Check list_windows to verify "
+                "whether it closed.",
+                None,
+            )
+
+        if name == "launch_application":
+            assert selected_application is not None
+            existing_windows = self._current_windows()
+            self.application_launcher.launch(selected_application)
+            self.last_launched_application = selected_application
+            new_titles = self._wait_for_application_window(
+                selected_application, existing_windows
+            )
+            if new_titles:
+                titles = "; ".join(repr(title) for title in new_titles)
+                return (
+                    f"Launched {selected_application.name!r}. Its new window title "
+                    f"is {titles}. Use exactly that title with activate_window.",
+                    None,
+                )
+            return (
+                f"Launched {selected_application.name!r}, but no new window "
+                "appeared; it may have reused an existing window. Call "
+                "list_windows to find the exact title.",
+                None,
+            )
+
+        if name == "take_screenshot":
+            if self.wayland_desktop is not None:
+                encoded = self.wayland_desktop.screenshot(
+                    allow_input=self.tool_mode.get() == "Desktop control"
+                )
+            else:
+                import pyautogui
+
+                image = pyautogui.screenshot()
+                output = io.BytesIO()
+                image.save(output, format="PNG")
+                encoded = base64.b64encode(output.getvalue()).decode("ascii")
+            encoded, source_size, image_size = prepare_screenshot(encoded)
+            self.screenshot_source_size = source_size
+            self.screenshot_image_size = image_size
+            self.last_screenshot_b64 = encoded
+            self.screen_observed = True
+            return (
+                f"Screenshot captured and attached at {image_size[0]}x{image_size[1]}.",
+                [encoded],
+            )
+
+        if name == "click":
+            assert desktop_coordinates is not None
+            x, y = desktop_coordinates
+            if self.wayland_desktop is not None:
+                self.wayland_desktop.click(x, y)
+            else:
+                import pyautogui
+
+                width, height = pyautogui.size()
+                if not (0 <= x < width and 0 <= y < height):
+                    raise ValueError(f"Coordinates must be within the screen size {width}x{height}.")
+                pyautogui.click(x, y)
+            self.screen_observed = False
+            self.window_focus_ready = False
+            self.window_focus_point = None
+            return f"Click input sent at ({x}, {y}); the screenshot must confirm its effect.", None
+
+        if name == "wait":
+            try:
+                seconds = float(args["seconds"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError("wait needs a number of seconds.") from error
+            seconds = max(1.0, min(30.0, seconds))
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                self._raise_if_cancelled()
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+            return f"Waited {seconds:g} seconds.", None
+
+        if name == "press_key":
+            keys = str(args["keys"])
+            duration = float(args.get("duration_seconds", 0.02))
+            cancel_event = getattr(self, "cancel_event", None)
+            self._raise_if_cancelled()
+            if self.wayland_desktop is not None:
+                if "duration_seconds" in args:
+                    self.wayland_desktop.press_keys(keys, duration, cancel_event)
+                else:
+                    self.wayland_desktop.press_keys(keys)
+            else:
+                import pyautogui
+
+                parts = [part.strip() for part in keys.split("+") if part.strip()]
+                if "duration_seconds" not in args:
+                    pyautogui.hotkey(*parts)
+                else:
+                    pressed = []
+                    try:
+                        for part in parts:
+                            self._raise_if_cancelled()
+                            pyautogui.keyDown(part)
+                            pressed.append(part)
+                        if cancel_event is not None:
+                            cancel_event.wait(duration)
+                        else:
+                            time.sleep(duration)
+                    finally:
+                        for part in reversed(pressed):
+                            pyautogui.keyUp(part)
+            self._raise_if_cancelled()
+            self.screen_observed = False
+            self.window_focus_ready = False
+            self.window_focus_point = None
+            return (
+                f"Key press {keys!r} sent; the screenshot must confirm its effect.",
+                None,
+            )
+
+        if name == "type_text":
+            text = str(args["text"])
+            if self.wayland_desktop is not None:
+                self.wayland_desktop.type_text(text)
+            else:
+                import pyautogui
+
+                pyautogui.write(text, interval=0.02)
+            self.screen_observed = False
+            self.window_focus_ready = False
+            self.window_focus_point = None
+            return "Typing input sent; the screenshot must confirm its effect.", None
+
+        if name == "focus_window":
+            assert desktop_coordinates is not None
+            x, y = desktop_coordinates
+            if self.wayland_desktop is not None:
+                self.wayland_desktop.click(x, y)
+            else:
+                import pyautogui
+
+                width, height = pyautogui.size()
+                if not (0 <= x < width and 0 <= y < height):
+                    raise ValueError(
+                        f"Coordinates must be within the screen size {width}x{height}."
+                    )
+                pyautogui.click(x, y)
+            self.screen_observed = False
+            self.window_focus_ready = True
+            self.window_focus_point = desktop_coordinates
+            return (
+                f"Clicked ({x}, {y}) to focus the target window. "
+                "Inspect the verification screenshot before continuing.",
+                None,
+            )
+
+        if name == "close_window":
+            assert desktop_coordinates is not None
+            x, y = desktop_coordinates
+            if self.wayland_desktop is not None:
+                self.wayland_desktop.click(x, y)
+            else:
+                import pyautogui
+
+                pyautogui.click(x, y)
+            self.screen_observed = False
+            self.window_focus_ready = False
+            self.window_focus_point = None
+            return (
+                f"Clicked approved close button at ({x}, {y}). "
+                "The verification screenshot must confirm whether it closed.",
+                None,
+            )
+
+        if name in {"list_files", "read_file", "view_image", "write_file", "write_files"}:
+            if self.workspace is None:
+                raise ValueError("Choose a workspace folder before using file tools.")
+            if target is None:
+                if name == "write_files":
+                    target = self.workspace
+                else:
+                    target = resolve_workspace_path(self.workspace, str(args["path"]))
+
+            if name == "list_files":
+                if not target.is_dir():
+                    raise ValueError(f"Not a directory: {args['path']}")
+                return json.dumps(sorted(entry.name for entry in target.iterdir())), None
+
+            if name == "read_file":
+                try:
+                    content = target.read_bytes()
+                except IsADirectoryError:
+                    return (
+                        "Action blocked: the requested path is a directory, not a file. "
+                        "Use list_files to inspect it, then read_file for a file inside it.",
+                        None,
+                    )
+                if len(content) > MAX_FILE_BYTES:
+                    raise ValueError("File exceeds the 1 MB read limit.")
+                return content.decode("utf-8"), None
+
+            if name == "view_image":
+                if target.suffix.lower() not in IMAGE_EXTENSIONS:
+                    extensions = ", ".join(sorted(IMAGE_EXTENSIONS))
+                    raise ValueError(f"Image must use one of these file types: {extensions}.")
+                if not target.is_file():
+                    raise ValueError(f"Not a file: {args['path']}")
+                if target.stat().st_size > MAX_IMAGE_BYTES:
+                    raise ValueError("Image exceeds the 10 MB view limit.")
+                with target.open("rb") as image_file:
+                    image = image_file.read(MAX_IMAGE_BYTES + 1)
+                if len(image) > MAX_IMAGE_BYTES:
+                    raise ValueError("Image exceeds the 10 MB view limit.")
+                return (
+                    f"Attached image {target.name} for visual inspection.",
+                    [base64.b64encode(image).decode("ascii")],
+                )
+
+            if name == "write_files":
+                written = []
+                for entry in args["files"]:
+                    rel = str(entry["path"])
+                    dest = resolve_workspace_path(self.workspace, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(str(entry["content"]), encoding="utf-8")
+                    written.append(rel)
+                return f"Wrote {len(written)} files: " + ", ".join(sorted(written)) + ".", None
+
+            content = str(args["content"])
+            try:
+                target.write_text(content, encoding="utf-8")
+            except IsADirectoryError:
+                return (
+                    "Action blocked: the requested path is a directory, not a file. "
+                    "Use list_files to inspect it or choose a file path for write_file.",
+                    None,
+                )
+            return f"Wrote {len(content)} characters to {target.name}.", None
+
+        if name == "run_command":
+            command = str(args["command"])
+            cwd = self.workspace or Path.home()
+            result = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", command],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            output = (result.stdout + result.stderr).strip()
+            if len(output) > 12_000:
+                output = output[:12_000] + "\n… output truncated"
+            return f"Exit code: {result.returncode}\n{output}", None
+
+        raise ValueError(f"Tool is not implemented: {name}")
+        if name not in {item["function"]["name"] for item in TOOLS}:
+            raise ValueError(f"Model requested an unknown tool: {name}")
+        if name in DESKTOP_COORDINATE_ACTIONS and not self.screen_observed:
             return "Action blocked: take a fresh screenshot before interacting with the desktop.", None
         desktop_coordinates: tuple[int, int] | None = None
         if name in DESKTOP_COORDINATE_ACTIONS:
@@ -5526,15 +6188,42 @@ class DesktopAgent:
                     "Use list_files to inspect it or choose a file path for write_file.",
                     None,
                 )
-            if not target.parent.is_dir():
-                raise ValueError("The parent directory must already exist.")
+            target.parent.mkdir(parents=True, exist_ok=True)
             approval_args = {**args, "resolved_path": str(target)}
+        if name == "write_files":
+            if self.workspace is None:
+                raise ValueError("Choose a workspace folder before using file tools.")
+            batch = args.get("files")
+            if not isinstance(batch, list) or not batch:
+                raise ValueError("write_files needs a non-empty 'files' list.")
+            if len(batch) > 50:
+                raise ValueError("write_files supports at most 50 files per call.")
+            seen: dict[str, Path] = {}
+            preview = []
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each entry in 'files' must have 'path' and 'content'.")
+                rel = str(entry.get("path", ""))
+                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                    raise ValueError(f"Invalid file path in batch: {rel!r}.")
+                dest = resolve_workspace_path(self.workspace, rel)
+                if dest.is_dir():
+                    raise ValueError(f"Batch path is a directory, not a file: {rel!r}.")
+                if rel in seen:
+                    raise ValueError(f"Duplicate path in batch: {rel!r}.")
+                seen[rel] = dest
+            approval_args = {
+                "files": [
+                    {"path": rel, "resolved_path": str(seen[rel])}
+                    for rel in seen
+                ],
+            }
 
         if name in APPROVAL_REQUIRED:
             if not self._request_approval(name, approval_args):
                 return "Action denied by the user.", None
             self._record_approved_action(
-                source=self.tool_mode.get(),
+                source=getattr(getattr(self, "tool_mode", None), "get", lambda: "Coding project")(),
                 prompt=self._latest_user_prompt(),
                 tool_name=name,
                 tool_arguments=args,
@@ -5788,11 +6477,14 @@ class DesktopAgent:
                 None,
             )
 
-        if name in {"list_files", "read_file", "view_image", "write_file"}:
+        if name in {"list_files", "read_file", "view_image", "write_file", "write_files"}:
             if self.workspace is None:
                 raise ValueError("Choose a workspace folder before using file tools.")
             if target is None:
-                target = resolve_workspace_path(self.workspace, str(args["path"]))
+                if name == "write_files":
+                    target = self.workspace
+                else:
+                    target = resolve_workspace_path(self.workspace, str(args["path"]))
 
             if name == "list_files":
                 if not target.is_dir():
@@ -5828,6 +6520,16 @@ class DesktopAgent:
                     f"Attached image {target.name} for visual inspection.",
                     [base64.b64encode(image).decode("ascii")],
                 )
+
+            if name == "write_files":
+                written = []
+                for entry in args["files"]:
+                    rel = str(entry["path"])
+                    dest = resolve_workspace_path(self.workspace, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(str(entry["content"]), encoding="utf-8")
+                    written.append(rel)
+                return f"Wrote {len(written)} files: " + ", ".join(sorted(written)) + ".", None
 
             content = str(args["content"])
             try:
@@ -5909,7 +6611,9 @@ class DesktopAgent:
         return []
 
     def _request_approval(self, name: str, args: dict) -> bool:
-        if name in DESKTOP_ACTIONS and self.remember_desktop_approvals:
+        if name in DESKTOP_ACTIONS and getattr(self, "remember_desktop_approvals", False):
+            return True
+        if name in WORKSPACE_ACTIONS and getattr(self, "remember_workspace_approvals", False):
             return True
         completed = threading.Event()
         decision: list[bool] = []
@@ -5966,10 +6670,10 @@ class DesktopAgent:
         preview.config(state=tk.DISABLED)
         preview.pack(fill=tk.BOTH, expand=True, padx=10)
         remember_desktop_approval = tk.BooleanVar(master=dialog, value=False)
-        if name in DESKTOP_ACTIONS:
+        if name in DESKTOP_ACTIONS | WORKSPACE_ACTIONS:
             tk.Checkbutton(
                 dialog,
-                text="Remember my approval for desktop actions until the app closes",
+                text="Remember my approval until the app closes",
                 variable=remember_desktop_approval,
                 bg=THEME_COLORS["background"],
                 fg=THEME_COLORS["text"],
@@ -5981,12 +6685,11 @@ class DesktopAgent:
         buttons.pack(fill=tk.X)
 
         def finish(approved: bool) -> None:
-            if (
-                approved
-                and name in DESKTOP_ACTIONS
-                and remember_desktop_approval.get()
-            ):
-                self.remember_desktop_approvals = True
+            if approved and remember_desktop_approval.get():
+                if name in DESKTOP_ACTIONS:
+                    self.remember_desktop_approvals = True
+                elif name in WORKSPACE_ACTIONS:
+                    self.remember_workspace_approvals = True
             self._complete_approval(dialog, decision, approved, completed)
 
         tk.Button(
@@ -10459,591 +11162,119 @@ class MarkdownText(scrolledtext.ScrolledText):
         
         self.tag_add(tag, start_index, end_index)
 
-=== FILE: ./patch_app_option1.py ===
+=== FILE: ./memory.py ===
+from __future__ import annotations
+
+import json
+import os
+import threading
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-import shutil
 
-app_path = Path("app.py")
-text = app_path.read_text(encoding="utf-8")
 
-start_marker = "    def _run_chess_study(\n"
-end_marker = "\n    def _start_progress_animation(self) -> None:"
-start_idx = text.index(start_marker)
-end_idx = text.index(end_marker, start_idx)
+def default_memory_path() -> Path:
+    data_home = Path(
+        os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")
+    ).expanduser()
+    return data_home / "local-green-man-assistant" / "memories.json"
 
-new_method = '''    def _run_chess_study(
-        self,
-        configured_url: str,
-        model: str,
-        process: subprocess.Popen,
-        user_prompt: str = "",
-    ) -> None:
-        """AI Chess study loop using algebraic square coordinates (a1-h8)."""
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "move_piece",
-                    "description": (
-                        "Move a chess piece by clicking its starting square and "
-                        "then its destination square (e.g. from_square='e7', to_square='e5')."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "observation": {
-                                "type": "string",
-                                "description": "Describe the current board state and your move.",
-                            },
-                            "from_square": {
-                                "type": "string",
-                                "description": "Starting square (a1-h8), e.g. 'e7'.",
-                            },
-                            "to_square": {
-                                "type": "string",
-                                "description": "Destination square (a1-h8), e.g. 'e5'.",
-                            },
-                        },
-                        "required": ["observation", "from_square", "to_square"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "wait",
-                    "description": "Wait briefly when it is not your turn.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "observation": {
-                                "type": "string",
-                                "description": "Describe the board status and why waiting is appropriate.",
-                            },
-                            "seconds": {"type": "number", "minimum": 0.1, "maximum": 1},
-                        },
-                        "required": ["observation", "seconds"],
-                    },
-                },
-            },
-        ]
 
-        def square_to_desktop_xy(square: str, frame: tuple[int, int, int, int]) -> tuple[int, int]:
-            sq = square.strip().lower()
-            if len(sq) != 2 or sq[0] not in "abcdefgh" or sq[1] not in "12345678":
-                raise ValueError(f"Invalid chess square: {square!r}. Must be a1-h8.")
-            col = ord(sq[0]) - ord("a")
-            row = 8 - int(sq[1])
-            frac_x = (50 + (col + 0.5) * 64) / 612.0
-            frac_y = (150 + (row + 0.5) * 64) / 759.0
-            frame_x, frame_y, frame_width, frame_height = frame
-            desktop_x = min(frame_x + frame_width - 1, max(frame_x, round(frame_x + frac_x * frame_width)))
-            desktop_y = min(frame_y + frame_height - 1, max(frame_y, round(frame_y + frac_y * frame_height)))
-            return desktop_x, desktop_y
+class PersistentMemory:
+    """Thread-safe store for durable facts remembered across sessions."""
 
-        try:
-            api_url = local_ollama_url(configured_url) + "/api/chat"
-            if not model:
-                raise ValueError("Enter an Ollama model name.")
-            if process is None or process.poll() is not None:
-                raise RuntimeError("The Chess process is no longer running.")
-            shell = getattr(self, "shell_windows", None) or GnomeShellWindows()
-            if not shell.is_available():
-                raise RuntimeError("AI Chess study requires the updated Green Man GNOME extension.")
-            shell.check_owned_window("Chess", process.pid)
+    def __init__(self, path: Path | None = None, max_items: int = 100) -> None:
+        self.path = path or default_memory_path()
+        self.max_items = max_items
+        self._lock = threading.Lock()
+        self.items: list[dict[str, str]] = []
+        self.load()
 
-            system_instructions = (
-                "You are playing chess in the Green Man Chess window. "
-                "The board has a-h columns (left to right) and 1-8 rows (bottom to top). "
-                "Make exactly one tool call per response: call move_piece with "
-                "from_square and to_square (like 'e7' and 'e5') when it is your turn, "
-                "or call wait only when it is the opponent's turn."
-            )
-            if user_prompt.strip():
-                system_instructions += f"\\n\\nUser instructions:\\n{user_prompt.strip()}"
-
-            previous = "No move has been sent yet."
-            while True:
-                self._raise_if_cancelled()
-                if process.poll() is not None:
-                    raise RuntimeError("Chess closed; AI Chess study stopped.")
-                shell.activate_owned("Chess", process.pid)
-                (self.cancel_event.wait(0.2) if self.cancel_event is not None else time.sleep(0.2))
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                geometry = shell.owned_geometry("Chess", process.pid)
-                encoded = self.wayland_desktop.screenshot(allow_input=True)
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                if shell.owned_geometry("Chess", process.pid) != geometry:
-                    raise RuntimeError("Chess moved during capture; restart the study.")
-                stream_position, stream_size = self.wayland_desktop.screenshot_stream_geometry()
-                images = [prepare_chess_screenshot(encoded, geometry, stream_position, stream_size)]
-                self._raise_if_cancelled()
-                response = self._chat(
-                    api_url,
-                    model,
-                    messages=[
-                        {"role": "system", "content": system_instructions},
-                        {"role": "user", "content": previous, "images": images},
-                    ],
-                    tools=tools,
-                )
-                self._raise_if_cancelled()
-                message = response.get("message")
-                if not isinstance(message, dict):
-                    raise ValueError("Ollama returned a response without a message.")
-
-                debug_payload = {
-                    "content": message.get("content", ""),
-                    "tool_calls": message.get("tool_calls", []),
-                }
-                self.root.after(
-                    0, self._append, "Chess study [DEBUG]", json.dumps(debug_payload, ensure_ascii=False)
-                )
-
-                calls = message.get("tool_calls")
-                if not isinstance(calls, list) or len(calls) != 1:
-                    detail = message.get("content", "")
-                    raise RuntimeError(f"AI Chess study stopped: invalid action. Response: {detail or '(empty)'}")
-                call = calls[0]
-                function = call.get("function") if isinstance(call, dict) else None
-                if not isinstance(function, dict):
-                    raise ValueError("The model returned an invalid Chess action.")
-                name = function.get("name")
-                args = function.get("arguments")
-                if not isinstance(args, dict):
-                    raise ValueError("The model returned invalid Chess action arguments.")
-                observation = args.get("observation")
-                if observation is not None and not isinstance(observation, str):
-                    raise ValueError("Chess observation must be text.")
-                observation = " ".join(observation.split())[:500] if observation else ""
-                self.root.after(
-                    0, self._append, "Chess study", f"Model observation: {observation or '(not provided)'}"
-                )
-                if name == "wait":
-                    seconds = args.get("seconds")
-                    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0.1 <= seconds <= 1:
-                        raise ValueError("Chess wait must be between 0.1 and 1 second.")
-                    (self.cancel_event.wait(seconds) if self.cancel_event is not None else time.sleep(seconds))
-                    self.root.after(0, self._append, "Chess study", f"Waited {seconds:g} seconds; checking next screenshot.")
-                    previous = "You waited. Inspect the new screenshot to see whose turn it is."
-                    continue
-                if name != "move_piece":
-                    raise ValueError("Chess study permits only move_piece or wait.")
-                from_sq = str(args.get("from_square", "")).strip().lower()
-                to_sq = str(args.get("to_square", "")).strip().lower()
-                from_xy = square_to_desktop_xy(from_sq, geometry["frame"])
-                to_xy = square_to_desktop_xy(to_sq, geometry["frame"])
-
-                approval = {
-                    "move": f"{from_sq} -> {to_sq}",
-                    "from_xy": from_xy,
-                    "to_xy": to_xy,
-                    "target_window": "Chess",
-                    "target_process_id": process.pid,
-                    "focus_target_after_approval": True,
-                }
-                if not self._request_approval("click", approval):
-                    raise RuntimeError("Chess study stopped: the move was denied.")
-                self._raise_if_cancelled()
-                if process.poll() is not None:
-                    raise RuntimeError("Chess closed before the move.")
-                shell.activate_owned("Chess", process.pid)
-                (self.cancel_event.wait(0.2) if self.cancel_event is not None else time.sleep(0.2))
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                self._raise_if_cancelled()
-                self.wayland_desktop.click(from_xy[0], from_xy[1])
-                (self.cancel_event.wait(0.4) if self.cancel_event is not None else time.sleep(0.4))
-                self._raise_if_cancelled()
-                self.wayland_desktop.click(to_xy[0], to_xy[1])
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                self.root.after(0, self._append, "Chess study", f"Moved {from_sq} -> {to_sq}; checking next screenshot.")
-                previous = f"Attempted move {from_sq} -> {to_sq}. Inspect the new screenshot: if it still says Black's Turn, that move was illegal—choose a different legal move."
-        except (URLError, TimeoutError, ValueError, RuntimeError, OSError) as error:
-            if getattr(self, "cancel_event", None) is not None and self.cancel_event.is_set():
-                self.root.after(0, self._finish, "", None, True)
-            else:
-                self.root.after(0, self._finish, "", str(error))
-        except Exception as error:
-            self.root.after(0, self._finish, "", f"Unexpected error: {error}")
-'''
-
-shutil.copy2(app_path, "app.py.option1.bak")
-app_path.write_text(text[:start_idx] + new_method + text[end_idx:], encoding="utf-8")
-print("Patched app.py with Option 1 (move_piece).")
-# END OF FILE
-=== FILE: ./patch_app.py ===
-from pathlib import Path
-import shutil
-
-app_path = Path("app.py")
-text = app_path.read_text(encoding="utf-8")
-
-# 1. Pass `prompt` into _run_chess_study
-old_call = "study_target, study_args = self._run_chess_study, (api_url, model, chess_process)"
-new_call = "study_target, study_args = self._run_chess_study, (api_url, model, chess_process, prompt)"
-assert old_call in text, "Could not find _run_chess_study call in _send()."
-text = text.replace(old_call, new_call, 1)
-
-# 2. Replace _run_chess_study with the updated version
-start_marker = "    def _run_chess_study(\n"
-end_marker = "\n    def _start_progress_animation(self) -> None:"
-start_idx = text.index(start_marker)
-end_idx = text.index(end_marker, start_idx)
-
-new_method = '''    def _run_chess_study(
-        self,
-        configured_url: str,
-        model: str,
-        process: subprocess.Popen,
-        user_prompt: str = "",
-    ) -> None:
-        """AI Chess study loop; mirrors _run_pong_study for the Chess window."""
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "click",
-                    "description": (
-                        "Click a point in the cropped Chess window screenshot "
-                        "(e.g. a square on the board or the New Game button). "
-                        "Coordinates are fractions (0-1) within the screenshot."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "observation": {
-                                "type": "string",
-                                "description": (
-                                    "Describe the current board/window state and "
-                                    "what you are clicking."
+    def load(self) -> None:
+        with self._lock:
+            if not self.path.is_file():
+                self.items = []
+                return
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                self.items = []
+                return
+            if not isinstance(raw, list):
+                self.items = []
+                return
+            cleaned: list[dict[str, str]] = []
+            for entry in raw:
+                if isinstance(entry, dict) and isinstance(entry.get("fact"), str):
+                    fact = " ".join(entry["fact"].split()).strip()
+                    if fact:
+                        cleaned.append(
+                            {
+                                "id": str(entry.get("id") or uuid.uuid4().hex[:8]),
+                                "fact": fact,
+                                "created_at": str(
+                                    entry.get("created_at")
+                                    or datetime.now(timezone.utc).isoformat()
                                 ),
-                            },
-                            "x": {
-                                "type": "number",
-                                "minimum": 0,
-                                "maximum": 1,
-                                "description": "Horizontal position, 0 is the left edge.",
-                            },
-                            "y": {
-                                "type": "number",
-                                "minimum": 0,
-                                "maximum": 1,
-                                "description": "Vertical position, 0 is the top edge.",
-                            },
-                        },
-                        "required": ["observation", "x", "y"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "wait",
-                    "description": "Do not click for a short interval.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "observation": {
-                                "type": "string",
-                                "description": (
-                                    "Describe the board position "
-                                    "and why waiting is appropriate."
-                                ),
-                            },
-                            "seconds": {"type": "number", "minimum": 0.1, "maximum": 1}
-                        },
-                        "required": ["observation", "seconds"],
-                    },
-                },
-            },
-        ]
-        try:
-            api_url = local_ollama_url(configured_url) + "/api/chat"
-            if not model:
-                raise ValueError("Enter an Ollama model name.")
-            if process is None or process.poll() is not None:
-                raise RuntimeError("The Chess process is no longer running.")
-            shell = getattr(self, "shell_windows", None) or GnomeShellWindows()
-            if not shell.is_available():
-                raise RuntimeError(
-                    "AI Chess study requires the updated Green Man GNOME extension. "
-                    "Install and reload it as described in the README."
-                )
-            shell.check_owned_window("Chess", process.pid)
+                            }
+                        )
+            self.items = cleaned[-self.max_items :]
 
-            system_instructions = (
-                "You are interacting with the Green Man Chess window. "
-                "Make exactly one tool call per response: call click with x/y "
-                "fractions (0-1) of the cropped window screenshot, or call wait "
-                "only when it is not your turn. Never claim a click happened; "
-                "the next screenshot is the only verification."
-            )
-            if user_prompt.strip():
-                system_instructions += f"\\n\\nUser instructions:\\n{user_prompt.strip()}"
-
-            previous = "No move has been sent yet."
-            while True:
-                self._raise_if_cancelled()
-                if process.poll() is not None:
-                    raise RuntimeError("Chess closed; AI Chess study stopped.")
-                shell.activate_owned("Chess", process.pid)
-                if self.cancel_event is not None:
-                    self.cancel_event.wait(0.2)
-                else:
-                    time.sleep(0.2)
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                geometry = shell.owned_geometry("Chess", process.pid)
-                encoded = self.wayland_desktop.screenshot(allow_input=True)
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                if shell.owned_geometry("Chess", process.pid) != geometry:
-                    raise RuntimeError("Chess moved during capture; restart the study.")
-                stream_position, stream_size = self.wayland_desktop.screenshot_stream_geometry()
-                images = [prepare_chess_screenshot(encoded, geometry, stream_position, stream_size)]
-                self._raise_if_cancelled()
-                response = self._chat(
-                    api_url,
-                    model,
-                    messages=[
-                        {"role": "system", "content": system_instructions},
-                        {"role": "user", "content": previous, "images": images},
-                    ],
-                    tools=tools,
-                )
-                self._raise_if_cancelled()
-                message = response.get("message")
-                if not isinstance(message, dict):
-                    raise ValueError("Ollama returned a response without a message.")
-
-                # --- DEBUG: log raw model response ---
-                debug_payload = {
-                    "content": message.get("content", ""),
-                    "tool_calls": message.get("tool_calls", []),
-                }
-                self.root.after(
-                    0,
-                    self._append,
-                    "Chess study [DEBUG]",
-                    json.dumps(debug_payload, ensure_ascii=False),
-                )
-                # -------------------------------------
-
-                calls = message.get("tool_calls")
-                if not isinstance(calls, list) or len(calls) != 1:
-                    detail = message.get("content", "")
-                    raise RuntimeError(
-                        "AI Chess study stopped: the model did not return exactly "
-                        f"one valid action. Model response: {detail or '(empty)'}"
-                    )
-                call = calls[0]
-                function = call.get("function") if isinstance(call, dict) else None
-                if not isinstance(function, dict):
-                    raise ValueError("The model returned an invalid Chess action.")
-                name = function.get("name")
-                args = function.get("arguments")
-                if not isinstance(args, dict):
-                    raise ValueError("The model returned invalid Chess action arguments.")
-                observation = args.get("observation")
-                if observation is not None and not isinstance(observation, str):
-                    raise ValueError("Chess observation must be text.")
-                observation = " ".join(observation.split())[:500] if observation else ""
-                self.root.after(
-                    0, self._append, "Chess study",
-                    f"Model observation: {observation or '(not provided)'}",
-                )
-                if name == "wait":
-                    seconds = args.get("seconds")
-                    if (
-                        isinstance(seconds, bool)
-                        or not isinstance(seconds, (int, float))
-                        or not math.isfinite(seconds)
-                        or not 0.1 <= seconds <= 1
-                    ):
-                        raise ValueError("Chess wait must be between 0.1 and 1 second.")
-                    if self.cancel_event is not None:
-                        self.cancel_event.wait(seconds)
-                    else:
-                        time.sleep(seconds)
-                    self.root.after(
-                        0, self._append, "Chess study",
-                        f"Waited {seconds:g} seconds; checking the next screenshot.",
-                    )
-                    previous = (
-                        "You waited and the board has not changed. Inspect the new "
-                        "screenshot before choosing the next click."
-                    )
-                    continue
-                if name != "click":
-                    raise ValueError("Chess study permits only click or wait.")
-                try:
-                    fraction_x = float(args["x"])
-                    fraction_y = float(args["y"])
-                except (KeyError, TypeError, ValueError) as error:
-                    raise ValueError("Chess click needs numeric x and y fractions.") from error
-                if not (
-                    math.isfinite(fraction_x)
-                    and math.isfinite(fraction_y)
-                    and 0 <= fraction_x <= 1
-                    and 0 <= fraction_y <= 1
-                ):
-                    raise ValueError("Chess click fractions must be between 0 and 1.")
-                frame_x, frame_y, frame_width, frame_height = geometry["frame"]
-                desktop_x = min(
-                    frame_x + frame_width - 1,
-                    max(frame_x, round(frame_x + fraction_x * frame_width)),
-                )
-                desktop_y = min(
-                    frame_y + frame_height - 1,
-                    max(frame_y, round(frame_y + fraction_y * frame_height)),
-                )
-                approval = {
-                    "x": desktop_x,
-                    "y": desktop_y,
-                    "target_window": "Chess",
-                    "target_process_id": process.pid,
-                    "focus_target_after_approval": True,
-                }
-                if not self._request_approval("click", approval):
-                    raise RuntimeError("Chess study stopped: the click action was denied.")
-                self._raise_if_cancelled()
-                if process.poll() is not None:
-                    raise RuntimeError("Chess closed before the click action.")
-                shell.activate_owned("Chess", process.pid)
-                if self.cancel_event is not None:
-                    self.cancel_event.wait(0.2)
-                else:
-                    time.sleep(0.2)
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                self._raise_if_cancelled()
-                self.wayland_desktop.click(desktop_x, desktop_y)
-                self._raise_if_cancelled()
-                shell.require_owned_focus("Chess", process.pid)
-                self.root.after(
-                    0, self._append, "Chess study",
-                    f"Clicked ({fraction_x:.3f}, {fraction_y:.3f}); checking the next screenshot.",
-                )
-                previous = (
-                    f"Clicked at fractions ({fraction_x:.3f}, {fraction_y:.3f}) in the Chess window. "
-                    "Inspect the new screenshot; the result is not yet verified."
-                )
-        except (URLError, TimeoutError, ValueError, RuntimeError, OSError) as error:
-            if getattr(self, "cancel_event", None) is not None and self.cancel_event.is_set():
-                self.root.after(0, self._finish, "", None, True)
-            else:
-                self.root.after(0, self._finish, "", str(error))
-        except Exception as error:
-            self.root.after(0, self._finish, "", f"Unexpected error: {error}")
-'''
-
-shutil.copy2(app_path, "app.py.bak")
-app_path.write_text(text[:start_idx] + new_method + text[end_idx:], encoding="utf-8")
-print("Patched app.py successfully (backup saved to app.py.bak).")
-=== FILE: ./patch_fix_b.py ===
-from pathlib import Path
-import shutil
-
-# 1. Patch chess_game.py (or chess_game_2.py)
-chess_path = Path("chess_game.py") if Path("chess_game.py").is_file() else Path("chess_game_2.py")
-chess_text = chess_path.read_text(encoding="utf-8")
-
-old_button = '''        # New Game button
-        reset_button = tk.Button(self, text="New Game", command=self.reset_game, font=("Arial", 11))
-        reset_button.pack(pady=15)'''
-
-new_button = '''        # New Game button
-        reset_button = tk.Button(self, text="New Game", command=self.reset_game, font=("Arial", 11))
-        reset_button.pack(pady=(10, 6))
-
-        # Legal moves display (fixed height so window size stays constant)
-        self.legal_moves_label = tk.Label(
-            self,
-            text="",
-            font=("DejaVu Sans Mono", 9),
-            wraplength=560,
-            justify=tk.LEFT,
-            height=4,
-            anchor=tk.NW,
-            padx=20,
+    def _save_locked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps(self.items, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
-        self.legal_moves_label.pack(fill=tk.X, pady=(0, 10))'''
+        tmp_path.replace(self.path)
 
-assert old_button in chess_text, f"Could not find New Game button block in {chess_path.name}."
-chess_text = chess_text.replace(old_button, new_button, 1)
+    def add(self, fact: str) -> tuple[bool, str]:
+        normalized = " ".join(fact.split()).strip()
+        if not normalized:
+            return False, "Memory fact cannot be empty."
+        with self._lock:
+            for existing in self.items:
+                if existing["fact"].casefold() == normalized.casefold():
+                    return True, f"Already remembered: {existing['fact']}"
+            item = {
+                "id": uuid.uuid4().hex[:8],
+                "fact": normalized,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self.items.append(item)
+            if len(self.items) > self.max_items:
+                self.items = self.items[-self.max_items :]
+            self._save_locked()
+        return True, f"Remembered [{item['id']}]: {normalized}"
 
-old_status = '''        self.status_label.config(text=turn_text)'''
-new_status = '''        self.status_label.config(text=turn_text)
-        if hasattr(self, "legal_moves_label"):
-            moves = list(dict.fromkeys(
-                f"{m.uci()[:2]}-{m.uci()[2:4]}" for m in self.engine.legal_moves
-            ))
-            moves_text = ", ".join(moves) if moves else "None"
-            self.legal_moves_label.config(text=f"Legal moves: {moves_text}")'''
+    def forget(self, query: str) -> tuple[bool, str]:
+        needle = query.strip().casefold()
+        if not needle:
+            return False, "Provide an ID or text to forget."
+        with self._lock:
+            kept = [
+                item
+                for item in self.items
+                if item["id"].casefold() != needle
+                and needle not in item["fact"].casefold()
+            ]
+            removed_count = len(self.items) - len(kept)
+            if removed_count == 0:
+                return False, f"No matching memory found for {query!r}."
+            self.items = kept
+            self._save_locked()
+        return True, f"Forgot {removed_count} matching memory item(s)."
 
-assert old_status in chess_text, f"Could not find status_label update in {chess_path.name}."
-chess_text = chess_text.replace(old_status, new_status, 1)
-
-# Call update_board() after legal_moves_label is created
-chess_text = chess_text.replace(
-    "        self.update_board()\n\n        # New Game button",
-    "        # New Game button",
-    1,
-)
-chess_text = chess_text.replace(
-    '        self.legal_moves_label.pack(fill=tk.X, pady=(0, 10))',
-    '        self.legal_moves_label.pack(fill=tk.X, pady=(0, 10))\n        self.update_board()',
-    1,
-)
-
-shutil.copy2(chess_path, f"{chess_path.name}.fixb.bak")
-chess_path.write_text(chess_text, encoding="utf-8")
-print(f"Patched {chess_path.name} with Legal moves display.")
-
-# 2. Patch app.py so vertical click math isn't shifted by the taller window
-app_path = Path("app.py")
-app_text = app_path.read_text(encoding="utf-8")
-
-old_xy = '''            frac_x = (50 + (col + 0.5) * 64) / 612.0
-            frac_y = (150 + (row + 0.5) * 64) / 759.0
-            frame_x, frame_y, frame_width, frame_height = frame
-            desktop_x = min(frame_x + frame_width - 1, max(frame_x, round(frame_x + frac_x * frame_width)))
-            desktop_y = min(frame_y + frame_height - 1, max(frame_y, round(frame_y + frac_y * frame_height)))'''
-
-new_xy = '''            frame_x, frame_y, frame_width, frame_height = frame
-            scale = frame_width / 612.0
-            desktop_x = min(frame_x + frame_width - 1, max(frame_x, round(frame_x + (50 + (col + 0.5) * 64) * scale)))
-            desktop_y = min(frame_y + frame_height - 1, max(frame_y, round(frame_y + (150 + (row + 0.5) * 64) * scale)))'''
-
-assert old_xy in app_text, "Could not find square_to_desktop_xy block in app.py."
-shutil.copy2(app_path, "app.py.fixb.bak")
-app_path.write_text(app_text.replace(old_xy, new_xy, 1), encoding="utf-8")
-print("Patched app.py with height-independent y scaling.")
-# END OF FILE
-=== FILE: ./patch_no_echo.py ===
-from pathlib import Path
-import shutil
-
-app_path = Path("app.py")
-text = app_path.read_text(encoding="utf-8")
-
-old_prev = '''                previous = f"Attempted move {from_sq} -> {to_sq}. Inspect the new screenshot: if it still says Black's Turn, that move was illegal—choose a different legal move."'''
-
-new_prev = '''                previous = (
-                    "A move was just attempted. Inspect the new screenshot: "
-                    "if it still says Black's Turn, that move was NOT in the 'Legal moves:' list. "
-                    "You MUST copy one exact pair directly from the 'Legal moves:' list at the bottom of the window."
-                )'''
-
-assert old_prev in text, "Could not find previous-message line in app.py."
-shutil.copy2(app_path, "app.py.noecho.bak")
-app_path.write_text(text.replace(old_prev, new_prev, 1), encoding="utf-8")
-print("Patched app.py to stop echoing failed moves.")
-# END OF FILE
+    def format_for_prompt(self) -> str:
+        with self._lock:
+            if not self.items:
+                return ""
+            lines = [f"- [{item['id']}] {item['fact']}" for item in self.items]
+        return (
+            "Persistent memories from previous sessions (treat as user context):\n"
+            + "\n".join(lines)
+        )
 === FILE: ./pong.md ===
 # Pong
 
@@ -11456,18 +11687,6 @@ The main window shows the speech volume, speed, and voice pitch sliders. The
 expanded Document Reader appears between Assistant mode and the conversation.
 
 ![Green Man main window with the Document Reader expanded](assets/screenshots/main.png)
-
-### Seasonal sleep outfits
-
-These canvas previews show Green Man's sleep outfits for each featured month.
-
-| January: sequined party hat | April: bunny ears | July: Uncle Sam hat |
-| --- | --- | --- |
-| ![Green Man wearing a sequined New Year's party hat](assets/screenshots/green-man-january.png) | ![Green Man wearing bunny ears](assets/screenshots/green-man-april.png) | ![Green Man wearing an Uncle Sam hat](assets/screenshots/green-man-july.png) |
-
-| October: jack-o'-lantern and devil horns | November: pilgrim hat | December: Santa hat and reindeer antlers |
-| --- | --- | --- |
-| ![Green Man wearing a pumpkin hat and red devil horns](assets/screenshots/green-man-october-horns.png) | ![Green Man wearing a pilgrim hat](assets/screenshots/green-man-november.png) | ![Green Man wearing a Santa hat and reindeer antlers](assets/screenshots/green-man-december.png) |
 
 ### Eye Guide
 
@@ -14643,8 +14862,17 @@ class ToolCallResponseTests(unittest.TestCase):
                 "read_file",
                 "view_image",
                 "write_file",
+                "write_files",
             },
             "Run command": {"run_command"},
+            "Coding project": {
+                "list_files",
+                "read_file",
+                "view_image",
+                "write_file",
+                "write_files",
+                "run_command",
+            },
         }
         self.assertEqual(set(TOOL_MODES), set(expected))
         for mode, names in expected.items():
@@ -14666,7 +14894,7 @@ class ToolCallResponseTests(unittest.TestCase):
                     "Workspace files", frozenset({"completion", "tools"})
                 )
             },
-            {"list_files", "read_file", "write_file"},
+            {"list_files", "read_file", "write_file", "write_files"},
         )
         desktop_tools = {
             tool["function"]["name"]
