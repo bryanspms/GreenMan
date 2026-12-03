@@ -10,6 +10,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import socket
@@ -26,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from face import EyeLegend, GreenManFace
-from speech import SpeechPlayer
+from speech import SoundEffectPlayer, SpeechPlayer
 from desktop_applications import DesktopApplication, DesktopApplicationLauncher
 from wayland_portal import WaylandDesktopPortal
 from gnome_shell_windows import GnomeShellWindows
@@ -115,6 +116,7 @@ from assistant_policy import (
     QWEN_VL_MODELS,
     SYSTEM_PROMPT,
     SYSTEM_VOICE,
+    TEXT_CONTEXT_TOKENS,
     TEXT_RESPONSE_TOKENS,
     THEME_COLORS,
     TOOL_CALL_RESPONSE_TOKENS,
@@ -250,6 +252,8 @@ class DesktopAgent:
         self.active_response = None
         self.active_response_lock = Lock()
         self._speech_events: queue.SimpleQueue[tuple[str, Event, object]] = queue.SimpleQueue()
+        self._sound_effect_errors: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self.visitor_sound = SoundEffectPlayer(self._sound_effect_errors.put)
         self._speech_event: Event | None = None
         self._speech_events_after: str | None = None
         self._pong_process: subprocess.Popen | None = None
@@ -292,6 +296,8 @@ class DesktopAgent:
         self.capability_check_pending = False
         self.model_list_request_id = 0
         self.model_list_url: str | None = None
+        self._model_labels: dict[str, str] = {}
+        self._model_names_by_label: dict[str, str] = {}
         self.screenshot_source_size: tuple[int, int] | None = None
         self.screenshot_image_size: tuple[int, int] | None = None
         self.remember_desktop_approvals = False
@@ -372,6 +378,12 @@ class DesktopAgent:
         self.face.show_next_visitor()
         return "break"
 
+    def _play_bird_tweet(self) -> None:
+        assets = Path(__file__).parent / "assets"
+        self.visitor_sound.play(random.choice(tuple(
+            assets / f"bird-tweet-{number}.wav" for number in range(1, 6)
+        )))
+
     def _start_sleep(self, _event: tk.Event) -> str:
         self._sleep_shortcut_releases = {"z", "shift", "control"}
         self.face.start_sleep_transition()
@@ -381,36 +393,28 @@ class DesktopAgent:
         """Register a cancel_event from document reading and start face animations."""
         self._document_reading_cancel_event = cancel_event
         self._document_reading_event_id = id(cancel_event)
-        # Don't start speaking yet - wait for the SpeechPlayer's on_start callback
-        # which will provide the real envelope data
 
     def _on_document_speech_actually_started(self, cancel_event: Event, envelope: list[float] | None, window_seconds: float) -> None:
         """Called when document reading audio actually starts (from SpeechPlayer.on_start)."""
-        # Store the envelope info so the highlighting thread can use it for better timing
         self.document_reader_ui.current_envelope = envelope
         self.document_reader_ui.current_window_seconds = window_seconds
-        # Signal the highlighting thread to start highlighting words now that audio is playing
         self.document_reader_ui.speech_actually_started.set()
 
     def _poll_speech_events(self) -> None:
+        while not self._sound_effect_errors.empty():
+            self.status.set(f"Visitor audio: {self._sound_effect_errors.get_nowait()}")
         while not self._speech_events.empty():
             kind, event, payload = self._speech_events.get_nowait()
-            
+
             if event is not self._document_reading_cancel_event:
                 if event is not self._speech_event:
-                    # Check if this is from document reading
                     if kind == "start" and event is self._document_reading_cancel_event:
-                        # Audio actually started for document reading - clear waiting state and start animations
                         self.face.set_waiting(False)
                         assert isinstance(payload, tuple)
                         self.face.start_speaking(*payload)
-                        # Signal the highlighting thread that audio has actually started
                         if self.document_reader_ui.on_speech_actually_started:
                             self.document_reader_ui.on_speech_actually_started(event, payload[0], payload[1])
                     elif kind == "stop" and event is self._document_reading_cancel_event:
-                        # Document reading audio for this chunk finished
-                        # Do NOT clear the document reading event - the reading loop will continue with next chunk
-                        # Only stop face speaking briefly between chunks
                         self.face.stop_speaking()
                     elif kind in ("pause", "resume") and event is self._document_reading_cancel_event:
                         self._speech_paused = kind == "pause"
@@ -468,80 +472,53 @@ class DesktopAgent:
         self.face.stop_speaking()
         self._speech_paused = False
         self._speech_pause_pending = False
-        # Strip Markdown syntax before speaking so the speech system doesn't
-        # try to pronounce ** or ` characters
         plain_text = strip_markdown(text)
         self._speech_event = self.speech.speak_async(plain_text)
         if not self.busy:
             self.stop_speech_button.config(state=tk.NORMAL)
 
     def _display_reading_text(self, text: str) -> None:
-        """Display text being read from document in the transcript with Markdown formatting."""
         self.transcript.config(state=tk.NORMAL)
-        
-        # Clear previous content and any highlighting
         self.transcript.delete("1.0", tk.END)
         self.transcript.tag_remove("current_step", "1.0", tk.END)
-        
-        # Insert the new text with Markdown formatting
         self.transcript.insert_markdown(text)
-        
-        # Note: Do NOT highlight the entire text here. Let the highlighting thread
-        # handle highlighting as speech plays. This ensures proper synchronization.
-        
-        # Make it read-only
         self.transcript.config(state=tk.DISABLED)
 
     def _highlight_word_in_transcript(self, word: str, start: int, end: int) -> None:
-        """Highlight a specific word in the transcript as it's being spoken."""
         self.transcript.config(state=tk.NORMAL)
-        
-        # Remove all highlighting
         self.transcript.tag_remove("current_step", "1.0", tk.END)
-        
-        # Convert character positions to Tkinter line.column format
         full_text = self.transcript.get("1.0", tk.END)
-        
-        # The transcript.get("1.0", tk.END) returns text with a trailing newline
-        # Remove it for position calculation
-        full_text_without_final_newline = full_text.rstrip('\n')
-        
-        # Adjust start and end if they're beyond the actual text
+        full_text_without_final_newline = full_text.rstrip("\n")
         actual_end = min(end, len(full_text_without_final_newline))
-        
-        # Function to convert character position to Tkinter line.column format
+
         def char_pos_to_tkinter(char_pos):
             if char_pos < 0 or char_pos > len(full_text_without_final_newline):
                 return None
             line = 1
             col = 0
             for i in range(char_pos):
-                if i < len(full_text_without_final_newline) and full_text_without_final_newline[i] == '\n':
+                if i < len(full_text_without_final_newline) and full_text_without_final_newline[i] == "\n":
                     line += 1
                     col = 0
                 else:
                     col += 1
             return f"{line}.{col}"
-        
+
         start_pos = char_pos_to_tkinter(start)
         end_pos = char_pos_to_tkinter(actual_end)
-        
+
         if start_pos is None or end_pos is None:
             self.transcript.tag_add("current_step", "1.0", tk.END)
         else:
-            # Apply highlighting
             try:
                 self.transcript.tag_add("current_step", start_pos, end_pos)
             except tk.TclError:
-                # If position is invalid, highlight all text
                 self.transcript.tag_add("current_step", "1.0", tk.END)
-        
+
         self.transcript.config(state=tk.DISABLED)
 
     def _stop_document_reading(self) -> None:
-        """Stop face animations when document reading finishes."""
         self.face.stop_speaking()
-        # Clear the document reading event so we stop matching document reading events
         self._document_reading_cancel_event = None
         self._update_send_button()
 
@@ -568,6 +545,7 @@ class DesktopAgent:
 
     def _close(self) -> None:
         self.speech.stop()
+        self.visitor_sound.stop()
         if getattr(self, "_pong_poll_after", None) is not None:
             self.root.after_cancel(self._pong_poll_after)
             self._pong_poll_after = None
@@ -650,7 +628,29 @@ class DesktopAgent:
         brand_row = tk.Frame(self.root, padx=10)
         brand_row.pack(fill=tk.X, pady=(6, 0))
         self.face = GreenManFace(
-            self.root, brand_row, THEME_COLORS, brand_row.cget("bg")
+            self.root, brand_row, THEME_COLORS, brand_row.cget("bg"),
+            on_woodpecker_peck=lambda: self.visitor_sound.play(
+                Path(__file__).parent / "assets" / "woodpecker-peck.wav"
+            ),
+            on_woodpecker_stop=self.visitor_sound.stop,
+            on_bird_tweet=self._play_bird_tweet,
+            on_bird_stop=self.visitor_sound.stop,
+            on_bee_buzz=lambda: self.visitor_sound.play(
+                Path(__file__).parent / "assets" / "bee-buzz.wav"
+            ),
+            on_bee_stop=self.visitor_sound.stop,
+            on_flutter=lambda: self.visitor_sound.play(
+                Path(__file__).parent / "assets" / "flutter.wav"
+            ),
+            on_flutter_stop=self.visitor_sound.stop,
+            on_ants_march=lambda: self.visitor_sound.play(
+                Path(__file__).parent / "assets" / "ants-drum.wav"
+            ),
+            on_ants_stop=self.visitor_sound.stop,
+            on_fly_buzz=lambda: self.visitor_sound.play(
+                Path(__file__).parent / "assets" / "fly-buzz.wav"
+            ),
+            on_fly_stop=self.visitor_sound.stop,
         )
         self.face.canvas.pack(side=tk.LEFT)
         self.face.set_animations(self.animations_enabled.get())
@@ -749,7 +749,7 @@ class DesktopAgent:
             textvariable=self.model_choice,
             values=(),
             state="readonly",
-            width=18,
+            width=40,
             postcommand=self._refresh_ollama_models,
         )
         self.model_selector.grid(row=0, column=1, sticky=tk.EW, padx=6, pady=1)
@@ -778,8 +778,6 @@ class DesktopAgent:
         self.image_context_selector.grid(row=2, column=1, sticky=tk.EW, padx=6, pady=1)
         self.image_context_selector.bind("<<ComboboxSelected>>", self._on_image_context_selected)
 
-        #folder_row = tk.Frame(self.root, padx=10, pady=(0, 8))
-        #folder_row.pack(fill=tk.X)
         folder_row = tk.Frame(self.root, padx=10)
         folder_row.pack(fill=tk.X, pady=(0, 8))
 
@@ -919,20 +917,12 @@ class DesktopAgent:
 
         mode_row = tk.LabelFrame(self.root, text="Assistant mode", padx=6, pady=2)
         mode_row.pack(fill=tk.X, padx=10, pady=(0, 4))
-        self.mode_buttons: list[tk.Radiobutton] = []
-        for mode in TOOL_MODES:
-            button = tk.Radiobutton(
-                mode_row,
-                text=mode,
-                variable=self.tool_mode,
-                value=mode,
-                activebackground=THEME_COLORS["surface"],
-                activeforeground=THEME_COLORS["text"],
-                selectcolor=THEME_COLORS["green_selected"],
-                command=self._save_preferences,
-            )
-            button.pack(side=tk.LEFT, padx=(0, 8))
-            self.mode_buttons.append(button)
+        self.mode_selector = ttk.Combobox(
+            mode_row, textvariable=self.tool_mode, values=tuple(TOOL_MODES),
+            state="readonly", width=max(map(len, TOOL_MODES)),
+        )
+        self.mode_selector.pack(side=tk.LEFT, padx=(0, 8))
+        self.mode_selector.bind("<<ComboboxSelected>>", self._on_mode_selected)
         self.record_actions_checkbox = tk.Checkbutton(
             mode_row,
             text="Record approved actions",
@@ -945,10 +935,9 @@ class DesktopAgent:
         )
         self.record_actions_checkbox.pack(side=tk.RIGHT)
 
-        # Document Reader UI
         self.document_reader_ui = DocumentReaderUI(
-            self.root, 
-            self.speech, 
+            self.root,
+            self.speech,
             on_text_ready=self._display_reading_text,
             on_waiting_changed=self.face.set_waiting,
             on_speech_started=self._register_document_speech_event,
@@ -993,9 +982,6 @@ class DesktopAgent:
             cursor="hand2",
             disabledforeground=THEME_COLORS["muted_text"],
         )
-        # Placed on the ScrolledText frame so it floats above the text, left of the scrollbar.
-        # Tk widgets cannot be translucent, so the button is only shown while the
-        # pointer is over the transcript and hidden otherwise.
         self.transcript.bind("<Enter>", self._show_save_button, add="+")
         self.transcript.bind("<Leave>", self._hide_save_button, add="+")
         self.save_transcript_button.bind("<Leave>", self._hide_save_button, add="+")
@@ -1220,6 +1206,9 @@ class DesktopAgent:
         self.image_context_tokens = selected
         self.image_context_choice.set(str(selected))
         self.status.set(f"Image context set to {selected} tokens for future image requests.")
+        self._save_preferences()
+
+    def _on_mode_selected(self, _event: tk.Event | None = None) -> None:
         self._save_preferences()
 
     def _save_preferences(self) -> None:
@@ -1752,12 +1741,10 @@ class DesktopAgent:
         if selected == "Tic-Tac-Toe":
             TicTacToeDialog(self.root, THEME_COLORS)
         elif selected == "Chess":
-            # Launch the chess game in a separate process (it owns its own Tk root).
             if self._chess_process is not None and self._chess_process.poll() is None:
                 self.status.set("Chess is already running.")
                 return
             self._chess_process = None
-            # Canonical name is chess_game.py; also accept legacy chess_py.py / chess.py.
             chess_candidates = ("chess_game.py", "chess_py.py", "chess.py")
             chess_path = next(
                 (
@@ -1838,7 +1825,7 @@ class DesktopAgent:
             self.status.set(f"Pong exited with an error: {detail}")
         else:
             self.status.set("Pong closed.")
-            
+
     def _wait_for_chess(self, process: subprocess.Popen) -> None:
         try:
             _, error = process.communicate()
@@ -1846,7 +1833,7 @@ class DesktopAgent:
             self._chess_results.put((None, str(exception)))
         else:
             self._chess_results.put((process.returncode, error))
-    
+
     def _poll_chess(self) -> None:
         self._chess_poll_after = None
         try:
@@ -1930,9 +1917,10 @@ class DesktopAgent:
 
     def _on_model_selected(self, _event: tk.Event | None = None) -> None:
         if self.busy:
-            self.model_choice.set(self.active_model)
+            self.model_choice.set(self._model_labels.get(self.active_model, self.active_model))
             return
-        model = self.model_choice.get()
+        selection = self.model_choice.get()
+        model = self._model_names_by_label.get(selection, selection)
         if model == self.active_model:
             return
         self._begin_model_load(model)
@@ -1943,6 +1931,9 @@ class DesktopAgent:
         request_id = self.model_list_request_id
         if configured_url != self.model_list_url:
             self.model_selector.config(values=())
+            self._model_labels = {}
+            self._model_names_by_label = {}
+            self.model_choice.set(self.active_model)
         threading.Thread(
             target=self._list_ollama_models_in_background,
             args=(configured_url, request_id),
@@ -1961,6 +1952,20 @@ class DesktopAgent:
         self.root.after(
             0, self._finish_ollama_model_list, configured_url, request_id, models, error
         )
+        if models is not None:
+            for model in models:
+                if request_id != self.model_list_request_id:
+                    return
+                try:
+                    capabilities = ollama_model_capabilities(configured_url, model)
+                    capability_error = None
+                except (URLError, TimeoutError, ValueError, RuntimeError, OSError) as exception:
+                    capabilities = None
+                    capability_error = str(exception)
+                self.root.after(
+                    0, self._finish_model_list_capabilities, configured_url,
+                    request_id, model, capabilities, capability_error,
+                )
 
     def _finish_ollama_model_list(
         self,
@@ -1978,10 +1983,51 @@ class DesktopAgent:
             self.status.set(f"Could not refresh the Ollama model list: {error}")
             return
         assert models is not None
+        previous_labels = self._model_labels if self.model_list_url == configured_url else {}
+        self._model_labels = {
+            model: previous_labels.get(model, model) for model in models
+        }
         self.model_list_url = configured_url
-        self.model_selector.config(values=models)
+        self._update_model_list_labels()
         if not models:
             self.status.set("No installed Ollama models found. Pull a model and reopen the list.")
+
+    def _update_model_list_labels(self) -> None:
+        selection = self.model_choice.get()
+        selected_model = self._model_names_by_label.get(selection, selection)
+        self._model_names_by_label = {
+            label: model for model, label in self._model_labels.items()
+        }
+        self.model_selector.config(values=tuple(self._model_labels.values()))
+        if selected_model in self._model_labels:
+            self.model_choice.set(self._model_labels[selected_model])
+
+    def _finish_model_list_capabilities(
+        self,
+        configured_url: str,
+        request_id: int,
+        model: str,
+        capabilities: frozenset[str] | None,
+        error: str | None,
+    ) -> None:
+        if (
+            request_id != self.model_list_request_id
+            or configured_url != self.url_entry.get().strip()
+            or model not in self._model_labels
+        ):
+            return
+        if error is not None:
+            label = "capabilities unavailable"
+            self.status.set(f"Could not check capabilities for {model}: {error}")
+        else:
+            assert capabilities is not None
+            parts = [name for name in ("vision", "tools") if name in capabilities]
+            parts.extend(sorted(capabilities - {"vision", "tools", "completion"}))
+            if not parts:
+                parts = ["completion"] if "completion" in capabilities else ["none reported"]
+            label = ", ".join(parts)
+        self._model_labels[model] = f"{model} ({label})"
+        self._update_model_list_labels()
 
     def _on_animations_toggled(self) -> None:
         self.face.set_animations(self.animations_enabled.get())
@@ -2038,6 +2084,54 @@ class DesktopAgent:
         except (OSError, ValueError) as error:
             self.root.after(0, self.status.set, f"Could not record dataset entry: {error}")
 
+    def _learn_from_tool_outcome(
+        self,
+        name: str,
+        arguments: dict,
+        result: str,
+        denied: bool,
+    ) -> None:
+        memory = getattr(self, "memory", None)
+        if memory is None or name in {
+            "take_screenshot",
+            "list_windows",
+            "list_applications",
+            "remember_fact",
+            "forget_fact",
+        }:
+            return
+        arg_preview = ", ".join(
+            f"{k}={v!r}" for k, v in list(arguments.items())[:3] if k != "content"
+        )
+        if denied:
+            memory.record_episode(
+                tool_name=name,
+                summary=f"User denied {name}({arg_preview}).",
+                outcome="denied",
+                lesson=f"Ask or confirm target details before running {name}({arg_preview}).",
+            )
+        elif result.startswith("Action blocked:"):
+            memory.record_episode(
+                tool_name=name,
+                summary=f"{name}({arg_preview}) -> {result}",
+                outcome="blocked",
+                lesson=f"Avoid repeating blocked {name}: {result}",
+            )
+        elif name == "run_command" and not result.startswith("Exit code: 0"):
+            first_line = result.splitlines()[0] if result else "non-zero exit"
+            memory.record_episode(
+                tool_name=name,
+                summary=f"{arg_preview} -> {first_line}",
+                outcome="error",
+                lesson=f"Command failed ({arg_preview}): {first_line}",
+            )
+        elif name in DESKTOP_ACTIONS | WORKSPACE_ACTIONS:
+            memory.record_episode(
+                tool_name=name,
+                summary=f"{name}({arg_preview}) succeeded.",
+                outcome="success",
+            )
+
     def _open_eye_guide(self) -> None:
         dialog = self.eye_legend_dialog
         if dialog is not None and dialog.winfo_exists():
@@ -2091,7 +2185,7 @@ class DesktopAgent:
         self.microphone_button.configure(cursor="")
         self.capability_check_id += 1
         self.capability_check_pending = False
-        self._update_mode_buttons()
+        self._update_mode_selector()
         self.model_selector.config(state=tk.DISABLED)
         self.url_entry.config(state=tk.DISABLED)
         self.new_chat_button.config(state=tk.DISABLED)
@@ -2173,7 +2267,9 @@ class DesktopAgent:
             control.configure(state=state)
         self._model_load_control_states = []
         if error:
-            self.model_choice.set(previous_model)
+            self.model_choice.set(
+                getattr(self, "_model_labels", {}).get(previous_model, previous_model)
+            )
             self._append("Error", error)
             self.status.set(f"Kept {previous_model} active.")
         else:
@@ -2192,7 +2288,7 @@ class DesktopAgent:
                     f"{model} does not support both vision and tool calling. "
                     "Screenshot and Desktop control are disabled."
                 )
-        self._update_mode_buttons()
+        self._update_mode_selector()
         self._update_send_button()
         if not error and self.voice_enabled.get():
             self._speak("Ready")
@@ -2209,7 +2305,7 @@ class DesktopAgent:
         configured_url = self.url_entry.get().strip()
         self.model_capabilities = None
         self.capability_check_pending = True
-        self._update_mode_buttons()
+        self._update_mode_selector()
         self.status.set(f"Checking capabilities for {model}…")
         threading.Thread(
             target=self._check_model_capabilities_in_background,
@@ -2253,7 +2349,7 @@ class DesktopAgent:
             return
         self.model_capabilities = capabilities
         self.capability_check_pending = False
-        self._update_mode_buttons()
+        self._update_mode_selector()
         if error:
             self.status.set(f"Could not check {model} capabilities: {error}")
         elif capabilities is not None and not self._supports_visual_tools():
@@ -2268,18 +2364,21 @@ class DesktopAgent:
         capabilities = getattr(self, "model_capabilities", None)
         return capabilities is None or {"vision", "tools"}.issubset(capabilities)
 
-    def _update_mode_buttons(self) -> None:
+    def _update_mode_selector(self) -> None:
         visual_tools_available = self._supports_visual_tools()
-        for mode, button in zip(TOOL_MODES, getattr(self, "mode_buttons", [])):
-            disabled = (
-                mode in {"Screenshot", "Desktop control"}
-                and (
-                    not visual_tools_available
-                    or getattr(self, "capability_check_pending", False)
-                )
+        selector = getattr(self, "mode_selector", None)
+        if selector is not None:
+            visual_modes_available = (
+                visual_tools_available
+                and not getattr(self, "capability_check_pending", False)
             )
-            button.config(
-                state=tk.DISABLED if self.busy or disabled else tk.NORMAL
+            selector.config(
+                values=tuple(
+                    mode for mode in TOOL_MODES
+                    if visual_modes_available
+                    or mode not in {"Screenshot", "Desktop control"}
+                ),
+                state=tk.DISABLED if self.busy else "readonly",
             )
         if (
             not visual_tools_available
@@ -2349,17 +2448,10 @@ class DesktopAgent:
 
     def _append(self, speaker: str, text: str) -> None:
         self.transcript.config(state=tk.NORMAL)
-        
-        # Insert speaker label in plain text
         speaker_prefix = f"{speaker}: "
         self.transcript.insert(tk.END, speaker_prefix)
-        
-        # Append the message text with Markdown formatting
         self.transcript.append_markdown(text)
-        
-        # Add spacing after the message
         self.transcript.insert(tk.END, "\n\n")
-        
         self.transcript.see(tk.END)
         self.transcript.config(state=tk.DISABLED)
 
@@ -2451,6 +2543,7 @@ class DesktopAgent:
                 )
             self.status.set(msg)
             return
+
         if prompt.startswith("/memories"):
             self.prompt.delete("1.0", tk.END)
             memory = getattr(self, "memory", None)
@@ -2462,6 +2555,7 @@ class DesktopAgent:
             self._append("Assistant", msg)
             self.status.set("Displayed saved memories.")
             return
+
         if (
             self.pending_image is not None
             and getattr(self, "capability_check_pending", False)
@@ -2532,8 +2626,7 @@ class DesktopAgent:
         self.save_transcript_button.config(state=tk.DISABLED)
         self.model_selector.config(state=tk.DISABLED)
         self.url_entry.config(state=tk.DISABLED)
-        for button in self.mode_buttons:
-            button.config(state=tk.DISABLED)
+        self._update_mode_selector()
         self.status.set("Working…")
         self._refresh_system_status()
         api_url = self.url_entry.get().strip()
@@ -2805,7 +2898,6 @@ class DesktopAgent:
         process: subprocess.Popen,
         user_prompt: str = "",
     ) -> None:
-        """AI Chess study loop using algebraic square coordinates (a1-h8)."""
         tools = [
             {
                 "type": "function",
@@ -3136,6 +3228,17 @@ class DesktopAgent:
             required_file_tools = required_workspace_tools(
                 desktop_request, mode
             )
+            write_requested = bool(
+                mode in {"Workspace files", "Coding project"}
+                and re.search(
+                    r"\b(write|save|update|fix|edit|modify|create|add\s+.*\bmethod|implement|patch)\b",
+                    desktop_request.casefold(),
+                )
+                and re.search(
+                    r"\b(file|files|script|class|code|workspace|\.cs|\.py|\.js|\.ts|\.json|\.md|\.txt)\b",
+                    desktop_request.casefold(),
+                )
+            )
             desktop_command = re.sub(
                 r"^(?:(?:please|can you|could you|would you|will you)\s+)+",
                 "",
@@ -3383,38 +3486,52 @@ class DesktopAgent:
                     required_file_tools
                     and not completed_tools.intersection(required_file_tools)
                 )
+                write_tool_missing = bool(
+                    write_requested
+                    and not completed_tools.intersection({"write_file", "write_files"})
+                )
                 if (
                     not tool_calls
                     and answer
                     and (
-                        (not tool_trace and is_text_tool_call(answer))
+                        is_text_tool_call(answer)
                         or file_tool_missing
+                        or write_tool_missing
                     )
                     and not text_tool_retry_used
                 ):
                     text_tool_retry_used = True
                     retry_messages = [dict(item) for item in self.messages]
+                    if write_tool_missing:
+                        nudge_text = (
+                            "\nThe user asked you to modify or write a file in the workspace, "
+                            "but you only replied with text/code and made NO native tool call. "
+                            "No file was written. First call read_file on the target file if you "
+                            "have not read it yet, or call write_file / write_files now using the "
+                            "API's native tool-calling format. Do not paste code in chat."
+                        )
+                    elif file_tool_missing:
+                        nudge_text = (
+                            "\nThe user's latest request requires inspecting a "
+                            "workspace file. Your previous response did not inspect "
+                            "it and is not acceptable. Emit a native file-tool call "
+                            "now. Use read_file for a named text file, list_files "
+                            "for the workspace or a directory, and view_image for "
+                            "an image. Do not describe the steps, print JSON, or "
+                            "invent a tool result."
+                        )
+                    else:
+                        nudge_text = (
+                            "\nYour previous response described a tool call "
+                            "or tool result as plain text. That response was not "
+                            "executed and its claimed result is invalid. If a "
+                            "tool is needed, emit one native tool call using the "
+                            "API tool-calling format. Do not print JSON, tool "
+                            "arguments, or invented tool results in the answer."
+                        )
                     retry_messages[0] = {
                         **retry_messages[0],
-                        "content": (
-                            retry_messages[0]["content"]
-                            + (
-                                "\nThe user's latest request requires inspecting a "
-                                "workspace file. Your previous response did not inspect "
-                                "it and is not acceptable. Emit a native file-tool call "
-                                "now. Use read_file for a named text file, list_files "
-                                "for the workspace or a directory, and view_image for "
-                                "an image. Do not describe the steps, print JSON, or "
-                                "invent a tool result."
-                                if file_tool_missing
-                                else "\nYour previous response described a tool call "
-                                "or tool result as plain text. That response was not "
-                                "executed and its claimed result is invalid. If a "
-                                "tool is needed, emit one native tool call using the "
-                                "API tool-calling format. Do not print JSON, tool "
-                                "arguments, or invented tool results in the answer."
-                            )
-                        ),
+                        "content": retry_messages[0]["content"] + nudge_text,
                     }
                     response = self._chat(
                         api_url,
@@ -3438,16 +3555,32 @@ class DesktopAgent:
                         )
                     tool_calls = message.get("tool_calls", [])
                     answer = message.get("content", "").strip()
+                    if not tool_calls and answer and is_text_tool_call(answer):
+                        raise RuntimeError(
+                            "The model emitted a JSON tool call as plain text instead "
+                            "of a native tool call, so no action was run. Try "
+                            "switching models (e.g. qwen2.5-coder:7b or llama3.1:8b) "
+                            "or re-running the turn."
+                        )
+                    if (
+                        not tool_calls
+                        and answer
+                        and write_requested
+                        and not completed_tools.intersection({"write_file", "write_files"})
+                    ):
+                        raise RuntimeError(
+                            "The model replied with text instead of calling write_file / "
+                            "write_files, so no file was modified. Switch to a stronger "
+                            "tool-calling model (such as qwen2.5-coder:7b or llama3.1:8b) "
+                            "and retry."
+                        )
                     if (
                         not tool_calls
                         and answer
                         and (
-                            is_text_tool_call(answer)
-                            or (
+                            required_file_tools
+                            and not completed_tools.intersection(
                                 required_file_tools
-                                and not completed_tools.intersection(
-                                    required_file_tools
-                                )
                             )
                         )
                     ):
@@ -3822,6 +3955,7 @@ class DesktopAgent:
                                     None,
                                 )
                         denied = result == "Action denied by the user."
+                        self._learn_from_tool_outcome(str(name), arguments, result, denied)
                         if not denied and not result.startswith("Action blocked:"):
                             completed_tools.add(str(name))
                         if name == "list_windows" and not result.startswith(
@@ -4186,8 +4320,6 @@ class DesktopAgent:
             raise QueryCancelled()
 
     def _chat(self, *args, **kwargs) -> dict:
-        # Ollama returns HTTP 500 when the model emits a malformed tool call
-        # (e.g. a raw newline in a JSON string); a fresh sample usually works.
         attempts = 3
         for attempt in range(attempts):
             try:
@@ -4216,6 +4348,7 @@ class DesktopAgent:
             "messages": self.messages if messages is None else messages,
             "stream": False,
             "options": {
+                "num_ctx": TEXT_CONTEXT_TOKENS,
                 "num_predict": TEXT_RESPONSE_TOKENS if not tools else TOOL_CALL_RESPONSE_TOKENS,
             },
         }
@@ -4237,6 +4370,7 @@ class DesktopAgent:
         elif model in QWEN_VL_MODELS and tools:
             payload_data["think"] = False
             payload_data["options"] = {
+                "num_ctx": TEXT_CONTEXT_TOKENS,
                 "num_predict": TOOL_CALL_RESPONSE_TOKENS,
                 "temperature": 0.2,
             }
@@ -4827,517 +4961,6 @@ class DesktopAgent:
             return f"Exit code: {result.returncode}\n{output}", None
 
         raise ValueError(f"Tool is not implemented: {name}")
-        if name not in {item["function"]["name"] for item in TOOLS}:
-            raise ValueError(f"Model requested an unknown tool: {name}")
-        if name in DESKTOP_COORDINATE_ACTIONS and not self.screen_observed:
-            return "Action blocked: take a fresh screenshot before interacting with the desktop.", None
-        desktop_coordinates: tuple[int, int] | None = None
-        if name in DESKTOP_COORDINATE_ACTIONS:
-            image_size = getattr(self, "screenshot_image_size", None)
-            source_size = getattr(self, "screenshot_source_size", None)
-            if image_size is None or source_size is None:
-                return (
-                    "Action blocked: take a fresh screenshot before choosing "
-                    "coordinates.",
-                    None,
-                )
-            try:
-                desktop_coordinates = scale_screenshot_coordinates(
-                    int(args["x"]),
-                    int(args["y"]),
-                    image_size,
-                    source_size,
-                )
-            except (KeyError, TypeError, ValueError) as error:
-                image_width, image_height = image_size
-                return (
-                    f"Action blocked: {error} Valid screenshot coordinates are "
-                    f"x=0..{image_width - 1} and y=0..{image_height - 1} "
-                    "(upper bounds excluded). No input was sent; use the attached "
-                    "screenshot to choose corrected coordinates.",
-                    None,
-                )
-
-        if name in {"focus_window", "close_window"}:
-            window_bounds = getattr(self, "agent_window_bounds", None)
-            if window_bounds is None:
-                return (
-                    "Action blocked: Green Man could not determine its own window "
-                    "bounds, so it cannot safely interact with another application.",
-                    None,
-                )
-            assert desktop_coordinates is not None
-            if point_within_window(
-                desktop_coordinates,
-                source_size,
-                window_bounds,
-            ):
-                return (
-                    "Action blocked: the chosen point is inside or too close to the "
-                    "Green Man window, not a safe point on the target application's "
-                    "visible close button. No input was sent. Choose the visible "
-                    "close button outside Green Man.",
-                    None,
-                )
-
-        target: Path | None = None
-        approval_args = args
-        if name == "press_key" and "duration_seconds" in args:
-            duration = args["duration_seconds"]
-            if (
-                isinstance(duration, bool)
-                or not isinstance(duration, (int, float))
-                or not math.isfinite(duration)
-                or not 0.02 <= duration <= 2
-            ):
-                raise ValueError("Key hold duration must be between 0.02 and 2 seconds.")
-        selected_window: AccessibleWindow | None = None
-        selected_application: DesktopApplication | None = None
-        if name == "list_windows":
-            controller = getattr(self, "window_controller", None)
-            if controller is None:
-                controller = AccessibleWindowController()
-                self.window_controller = controller
-            return (
-                json.dumps(
-                    [
-                        {
-                            "application": window.application,
-                            "title": window.title,
-                        }
-                        for window in controller.list_windows()
-                    ],
-                    ensure_ascii=False,
-                ),
-                None,
-            )
-        if name == "list_applications":
-            launcher = getattr(self, "application_launcher", None)
-            if launcher is None:
-                launcher = DesktopApplicationLauncher()
-                self.application_launcher = launcher
-            return (
-                json.dumps(
-                    [
-                        {
-                            "name": application.name,
-                            "desktop_id": application.desktop_id,
-                        }
-                        for application in launcher.list_applications()
-                    ],
-                    ensure_ascii=False,
-                ),
-                None,
-            )
-        if name == "launch_application":
-            launcher = getattr(self, "application_launcher", None)
-            if launcher is None:
-                launcher = DesktopApplicationLauncher()
-                self.application_launcher = launcher
-            selected_application = launcher.resolve_application(
-                launcher.list_applications(), self._title_or_app(args)
-            )
-            approval_args = {
-                "application": selected_application.name,
-                "desktop_id": selected_application.desktop_id,
-            }
-        if name in {"activate_window", "close_named_window"}:
-            controller = getattr(self, "window_controller", None)
-            if controller is None:
-                controller = AccessibleWindowController()
-                self.window_controller = controller
-            root = getattr(self, "root", None)
-            protected_title = root.title() if root is not None else get_app_title()
-            selected_window = controller.select_window(
-                controller.list_windows(),
-                self._title_or_app(args),
-                protected_title,
-            )
-            approval_args = {
-                "application": selected_window.application,
-                "title": selected_window.title,
-            }
-        if name == "write_file":
-            if self.workspace is None:
-                raise ValueError("Choose a workspace folder before using file tools.")
-            target = resolve_workspace_path(self.workspace, str(args["path"]))
-            if target.is_dir():
-                return (
-                    "Action blocked: the requested path is a directory, not a file. "
-                    "Use list_files to inspect it or choose a file path for write_file.",
-                    None,
-                )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            approval_args = {**args, "resolved_path": str(target)}
-        if name == "write_files":
-            if self.workspace is None:
-                raise ValueError("Choose a workspace folder before using file tools.")
-            batch = args.get("files")
-            if not isinstance(batch, list) or not batch:
-                raise ValueError("write_files needs a non-empty 'files' list.")
-            if len(batch) > 50:
-                raise ValueError("write_files supports at most 50 files per call.")
-            seen: dict[str, Path] = {}
-            preview = []
-            for entry in batch:
-                if not isinstance(entry, dict):
-                    raise ValueError("Each entry in 'files' must have 'path' and 'content'.")
-                rel = str(entry.get("path", ""))
-                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-                    raise ValueError(f"Invalid file path in batch: {rel!r}.")
-                dest = resolve_workspace_path(self.workspace, rel)
-                if dest.is_dir():
-                    raise ValueError(f"Batch path is a directory, not a file: {rel!r}.")
-                if rel in seen:
-                    raise ValueError(f"Duplicate path in batch: {rel!r}.")
-                seen[rel] = dest
-            approval_args = {
-                "files": [
-                    {"path": rel, "resolved_path": str(seen[rel])}
-                    for rel in seen
-                ],
-            }
-
-        if name in APPROVAL_REQUIRED:
-            if not self._request_approval(name, approval_args):
-                return "Action denied by the user.", None
-            self._record_approved_action(
-                source=getattr(getattr(self, "tool_mode", None), "get", lambda: "Coding project")(),
-                prompt=self._latest_user_prompt(),
-                tool_name=name,
-                tool_arguments=args,
-                screenshot_b64=self.last_screenshot_b64 if self.screen_observed else None,
-                screenshot_size=self.screenshot_image_size if self.screen_observed else None,
-            )
-
-        if name in {"activate_window", "close_named_window"}:
-            assert selected_window is not None
-            controller = self.window_controller
-            root = getattr(self, "root", None)
-            protected_title = root.title() if root is not None else get_app_title()
-            shell_windows = getattr(self, "shell_windows", None)
-            if shell_windows is None:
-                shell_windows = GnomeShellWindows()
-                self.shell_windows = shell_windows
-            if shell_windows.is_available():
-                self.screen_observed = False
-                self.window_focus_ready = False
-                self.window_focus_point = None
-                if name == "activate_window":
-                    shell_windows.activate(selected_window.title)
-                    time.sleep(0.75)
-                    return (
-                        f"Brought {selected_window.title!r} "
-                        f"({selected_window.application}) to the foreground.",
-                        None,
-                    )
-                self.last_named_close_window = selected_window
-                shell_windows.close(selected_window.title)
-                time.sleep(1.5)
-                # Never fall back to a global Alt+F4: if the target ignores or
-                # delays the close (e.g. a save prompt), focus can land on
-                # another window such as Visual Studio Code and close that.
-                if shell_windows.has_window(selected_window.title):
-                    return (
-                        f"Asked {selected_window.title!r} "
-                        f"({selected_window.application}) to close, but it is "
-                        "still open (it may be showing a save prompt). Check "
-                        "list_windows and handle any dialog before retrying.",
-                        None,
-                    )
-                return (
-                    f"Asked {selected_window.title!r} "
-                    f"({selected_window.application}) to close. Check "
-                    "list_windows to verify whether it closed.",
-                    None,
-                )
-            focused_window = controller.focus_window(
-                selected_window.title, protected_title
-            )
-            if (
-                focused_window.application != selected_window.application
-                or focused_window.title != selected_window.title
-                or focused_window.bus_name != selected_window.bus_name
-                or focused_window.object_path != selected_window.object_path
-            ):
-                raise RuntimeError(
-                    "The matching desktop window changed after approval. "
-                    "No keyboard shortcut was sent."
-                )
-            if name == "activate_window":
-                self.screen_observed = False
-                self.window_focus_ready = False
-                self.window_focus_point = None
-                return (
-                    f"Brought {focused_window.title!r} "
-                    f"({focused_window.application}) to the foreground.",
-                    None,
-                )
-            self.last_named_close_window = focused_window
-            if self.wayland_desktop is not None:
-                self.wayland_desktop.close_focused_window()
-            else:
-                import pyautogui
-
-                pyautogui.hotkey("alt", "f4")
-            self.screen_observed = False
-            self.window_focus_ready = False
-            self.window_focus_point = None
-            return (
-                f"Sent the close-window shortcut to {focused_window.title!r} "
-                f"({focused_window.application}). Check list_windows to verify "
-                "whether it closed.",
-                None,
-            )
-
-        if name == "launch_application":
-            assert selected_application is not None
-            existing_windows = self._current_windows()
-            self.application_launcher.launch(selected_application)
-            self.last_launched_application = selected_application
-            new_titles = self._wait_for_application_window(
-                selected_application, existing_windows
-            )
-            if new_titles:
-                titles = "; ".join(repr(title) for title in new_titles)
-                return (
-                    f"Launched {selected_application.name!r}. Its new window title "
-                    f"is {titles}. Use exactly that title with activate_window.",
-                    None,
-                )
-            return (
-                f"Launched {selected_application.name!r}, but no new window "
-                "appeared; it may have reused an existing window. Call "
-                "list_windows to find the exact title.",
-                None,
-            )
-
-        if name == "take_screenshot":
-            if self.wayland_desktop is not None:
-                encoded = self.wayland_desktop.screenshot(
-                    allow_input=self.tool_mode.get() == "Desktop control"
-                )
-            else:
-                import pyautogui
-
-                image = pyautogui.screenshot()
-                output = io.BytesIO()
-                image.save(output, format="PNG")
-                encoded = base64.b64encode(output.getvalue()).decode("ascii")
-            encoded, source_size, image_size = prepare_screenshot(encoded)
-            self.screenshot_source_size = source_size
-            self.screenshot_image_size = image_size
-            self.last_screenshot_b64 = encoded
-            self.screen_observed = True
-            return (
-                f"Screenshot captured and attached at {image_size[0]}x{image_size[1]}.",
-                [encoded],
-            )
-
-        if name == "click":
-            assert desktop_coordinates is not None
-            x, y = desktop_coordinates
-            if self.wayland_desktop is not None:
-                self.wayland_desktop.click(x, y)
-            else:
-                import pyautogui
-
-                width, height = pyautogui.size()
-                if not (0 <= x < width and 0 <= y < height):
-                    raise ValueError(f"Coordinates must be within the screen size {width}x{height}.")
-                pyautogui.click(x, y)
-            self.screen_observed = False
-            self.window_focus_ready = False
-            self.window_focus_point = None
-            return f"Click input sent at ({x}, {y}); the screenshot must confirm its effect.", None
-
-        if name == "wait":
-            try:
-                seconds = float(args["seconds"])
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError("wait needs a number of seconds.") from error
-            seconds = max(1.0, min(30.0, seconds))
-            deadline = time.monotonic() + seconds
-            while time.monotonic() < deadline:
-                self._raise_if_cancelled()
-                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-            return f"Waited {seconds:g} seconds.", None
-
-        if name == "press_key":
-            keys = str(args["keys"])
-            duration = float(args.get("duration_seconds", 0.02))
-            cancel_event = getattr(self, "cancel_event", None)
-            self._raise_if_cancelled()
-            if self.wayland_desktop is not None:
-                if "duration_seconds" in args:
-                    self.wayland_desktop.press_keys(keys, duration, cancel_event)
-                else:
-                    self.wayland_desktop.press_keys(keys)
-            else:
-                import pyautogui
-
-                parts = [part.strip() for part in keys.split("+") if part.strip()]
-                if "duration_seconds" not in args:
-                    pyautogui.hotkey(*parts)
-                else:
-                    pressed = []
-                    try:
-                        for part in parts:
-                            self._raise_if_cancelled()
-                            pyautogui.keyDown(part)
-                            pressed.append(part)
-                        if cancel_event is not None:
-                            cancel_event.wait(duration)
-                        else:
-                            time.sleep(duration)
-                    finally:
-                        for part in reversed(pressed):
-                            pyautogui.keyUp(part)
-            self._raise_if_cancelled()
-            self.screen_observed = False
-            self.window_focus_ready = False
-            self.window_focus_point = None
-            return (
-                f"Key press {keys!r} sent; the screenshot must confirm its effect.",
-                None,
-            )
-
-        if name == "type_text":
-            text = str(args["text"])
-            if self.wayland_desktop is not None:
-                self.wayland_desktop.type_text(text)
-            else:
-                import pyautogui
-
-                pyautogui.write(text, interval=0.02)
-            self.screen_observed = False
-            self.window_focus_ready = False
-            self.window_focus_point = None
-            return "Typing input sent; the screenshot must confirm its effect.", None
-
-        if name == "focus_window":
-            assert desktop_coordinates is not None
-            x, y = desktop_coordinates
-            if self.wayland_desktop is not None:
-                self.wayland_desktop.click(x, y)
-            else:
-                import pyautogui
-
-                width, height = pyautogui.size()
-                if not (0 <= x < width and 0 <= y < height):
-                    raise ValueError(
-                        f"Coordinates must be within the screen size {width}x{height}."
-                    )
-                pyautogui.click(x, y)
-            self.screen_observed = False
-            self.window_focus_ready = True
-            self.window_focus_point = desktop_coordinates
-            return (
-                f"Clicked ({x}, {y}) to focus the target window. "
-                "Inspect the verification screenshot before continuing.",
-                None,
-            )
-
-        if name == "close_window":
-            assert desktop_coordinates is not None
-            x, y = desktop_coordinates
-            if self.wayland_desktop is not None:
-                self.wayland_desktop.click(x, y)
-            else:
-                import pyautogui
-
-                pyautogui.click(x, y)
-            self.screen_observed = False
-            self.window_focus_ready = False
-            self.window_focus_point = None
-            return (
-                f"Clicked approved close button at ({x}, {y}). "
-                "The verification screenshot must confirm whether it closed.",
-                None,
-            )
-
-        if name in {"list_files", "read_file", "view_image", "write_file", "write_files"}:
-            if self.workspace is None:
-                raise ValueError("Choose a workspace folder before using file tools.")
-            if target is None:
-                if name == "write_files":
-                    target = self.workspace
-                else:
-                    target = resolve_workspace_path(self.workspace, str(args["path"]))
-
-            if name == "list_files":
-                if not target.is_dir():
-                    raise ValueError(f"Not a directory: {args['path']}")
-                return json.dumps(sorted(entry.name for entry in target.iterdir())), None
-
-            if name == "read_file":
-                try:
-                    content = target.read_bytes()
-                except IsADirectoryError:
-                    return (
-                        "Action blocked: the requested path is a directory, not a file. "
-                        "Use list_files to inspect it, then read_file for a file inside it.",
-                        None,
-                    )
-                if len(content) > MAX_FILE_BYTES:
-                    raise ValueError("File exceeds the 1 MB read limit.")
-                return content.decode("utf-8"), None
-
-            if name == "view_image":
-                if target.suffix.lower() not in IMAGE_EXTENSIONS:
-                    extensions = ", ".join(sorted(IMAGE_EXTENSIONS))
-                    raise ValueError(f"Image must use one of these file types: {extensions}.")
-                if not target.is_file():
-                    raise ValueError(f"Not a file: {args['path']}")
-                if target.stat().st_size > MAX_IMAGE_BYTES:
-                    raise ValueError("Image exceeds the 10 MB view limit.")
-                with target.open("rb") as image_file:
-                    image = image_file.read(MAX_IMAGE_BYTES + 1)
-                if len(image) > MAX_IMAGE_BYTES:
-                    raise ValueError("Image exceeds the 10 MB view limit.")
-                return (
-                    f"Attached image {target.name} for visual inspection.",
-                    [base64.b64encode(image).decode("ascii")],
-                )
-
-            if name == "write_files":
-                written = []
-                for entry in args["files"]:
-                    rel = str(entry["path"])
-                    dest = resolve_workspace_path(self.workspace, rel)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(str(entry["content"]), encoding="utf-8")
-                    written.append(rel)
-                return f"Wrote {len(written)} files: " + ", ".join(sorted(written)) + ".", None
-
-            content = str(args["content"])
-            try:
-                target.write_text(content, encoding="utf-8")
-            except IsADirectoryError:
-                return (
-                    "Action blocked: the requested path is a directory, not a file. "
-                    "Use list_files to inspect it or choose a file path for write_file.",
-                    None,
-                )
-            return f"Wrote {len(content)} characters to {target.name}.", None
-
-        if name == "run_command":
-            command = str(args["command"])
-            cwd = self.workspace or Path.home()
-            result = subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", "-c", command],
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            output = (result.stdout + result.stderr).strip()
-            if len(output) > 12_000:
-                output = output[:12_000] + "\n… output truncated"
-            return f"Exit code: {result.returncode}\n{output}", None
-
-        raise ValueError(f"Tool is not implemented: {name}")
 
     @staticmethod
     def _title_or_app(args: dict) -> str:
@@ -5369,7 +4992,6 @@ class DesktopAgent:
         existing_windows: set[tuple[str, str]],
         timeout: float = 10.0,
     ) -> list[str]:
-        """Wait for windows that did not exist before launch; return their titles."""
         name = application.name.casefold()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -5523,19 +5145,19 @@ class DesktopAgent:
         if turn_started_at is not None:
             elapsed_seconds = max(0.0, time.monotonic() - turn_started_at)
             time_display = format_elapsed_time(elapsed_seconds)
-            
+
             if metrics:
                 prompt_tokens = metrics.get("prompt_eval_count", 0)
                 gen_tokens = metrics.get("eval_count", 0)
                 eval_duration_ns = metrics.get("eval_duration", 0)
-                
+
                 if gen_tokens > 0 and eval_duration_ns > 0:
                     tps = gen_tokens / (eval_duration_ns / 1_000_000_000.0)
                     metrics_str = f" ({prompt_tokens:,} in / {gen_tokens:,} out · {tps:.1f} tok/s)"
                 else:
                     metrics_str = f" ({prompt_tokens:,} in / {gen_tokens:,} out)"
                 time_display += metrics_str
-                
+
             self._append("Query Duration", time_display)
         self.model_selector.config(state="readonly")
         self.url_entry.config(state=tk.NORMAL)
@@ -5548,7 +5170,7 @@ class DesktopAgent:
         self._update_send_button()
         self.new_chat_button.config(state=tk.NORMAL)
         self.save_transcript_button.config(state=tk.NORMAL)
-        self._update_mode_buttons()
+        self._update_mode_selector()
 
 
 def main() -> None:

@@ -6,6 +6,9 @@ from datetime import date
 from unittest.mock import Mock, patch
 
 from face import (
+    ANT_COUNT,
+    ANT_SPACING,
+    ANT_TRAVEL_SECONDS,
     BIRD_COLORS,
     BLINK_LID_LEVELS,
     FACE_HEIGHT,
@@ -15,6 +18,9 @@ from face import (
     GLASSES_WIDTH,
     NOSE_TWITCH_OFFSETS,
     RECORDING_EYE_COLOR,
+    SPIDER_BUILD_SECONDS,
+    SPIDER_FALL_SECONDS,
+    SPIDER_TRAVEL_SECONDS,
     SLEEP_BLINK_COUNT,
     SLEEP_BLINK_SECONDS,
     SLEEP_IDLE_SECONDS,
@@ -22,6 +28,8 @@ from face import (
     WAITING_EYE_COLOR,
     VISITOR_FLIGHT_SECONDS,
     VISITOR_TAG,
+    WOODPECKER_FLIGHT_SECONDS,
+    WOODPECKER_PECK_SECONDS,
     EyeLegend,
     GreenManFace,
 )
@@ -75,6 +83,188 @@ class FlyingVisitorTests(unittest.TestCase):
             self.assertEqual(face._last_activity, previous_activity)
             face._visitor_after = None
             face.canvas.delete(VISITOR_TAG)
+
+    def test_bee_buzzes_once_until_flight_finishes_or_is_disabled(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_bee_buzz = Mock()
+        face._on_bee_stop = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            face._visitor_choices = ["bee"]
+            face._start_visitor()
+            tick = after.call_args.args[1]
+            face._on_bee_buzz.assert_called_once_with()
+            now.return_value = VISITOR_FLIGHT_SECONDS / 2
+            tick()
+            face._on_bee_buzz.assert_called_once_with()
+            face._on_bee_stop.assert_not_called()
+            now.return_value = VISITOR_FLIGHT_SECONDS
+            tick()
+            face._on_bee_stop.assert_called_once_with()
+            now.return_value = 10.0
+            face._visitor_choices = ["bee"]
+            face._start_visitor()
+            face.set_animations(False)
+            self.assertEqual(face._on_bee_buzz.call_count, 2)
+            self.assertEqual(face._on_bee_stop.call_count, 2)
+
+    def test_bee_buzz_stops_on_canvas_destroy(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_bee_buzz = Mock()
+        face._on_bee_stop = Mock()
+        face._visitor_choices = ["bee"]
+        face._start_visitor()
+        face._on_bee_buzz.assert_called_once_with()
+        face.canvas.destroy()
+        face._on_bee_stop.assert_called_once_with()
+
+    def test_other_visitors_do_not_buzz(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_bee_buzz = Mock()
+        with patch("face.time.monotonic", return_value=0.0), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ), patch.object(face, "_start_woodpecker"), patch.object(face, "_start_spider"):
+            for visitor in ("fly", "moth", "butterfly", "bird", "woodpecker", "spider"):
+                with self.subTest(visitor=visitor):
+                    face._visitor_choices = [visitor]
+                    face._start_visitor()
+                    face.canvas.delete(VISITOR_TAG)
+                    face._visitor_after = None
+            face._on_bee_buzz.assert_not_called()
+
+    def test_fly_buzzes_during_straight_flight_and_stops_when_disabled(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_fly_buzz = Mock()
+        face._on_fly_stop = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch(
+            "face.random.random", return_value=1.0
+        ), patch("face.random.choice", return_value=1), patch(
+            "face.random.uniform", return_value=60.0
+        ), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            face._visitor_choices = ["fly"]
+            face._start_visitor()
+            face._on_fly_buzz.assert_called_once_with()
+            body = face.canvas.find_withtag(VISITOR_TAG)[2]
+            head = face.canvas.find_withtag("fly_head")[0]
+            eyes = face.canvas.find_withtag("fly_eye")
+            self.assertEqual(len(eyes), 2)
+            self.assertTrue(all(face.canvas.itemcget(eye, "fill") == "#b93232" for eye in eyes))
+            tick = after.call_args.args[1]
+            now.return_value = VISITOR_FLIGHT_SECONDS / 2
+            tick()
+            bounds = face.canvas.coords(body)
+            self.assertAlmostEqual((bounds[0] + bounds[2]) / 2, FACE_WIDTH / 2 * FACE_SCALE)
+            self.assertGreater(face.canvas.coords(head)[0], bounds[0])
+            face._on_fly_buzz.assert_called_once_with()
+            face._on_fly_stop.assert_not_called()
+            now.return_value = VISITOR_FLIGHT_SECONDS
+            tick()
+            face._on_fly_stop.assert_called_once_with()
+            now.return_value = 10.0
+            face._visitor_choices = ["fly"]
+            face._start_visitor()
+            face.set_animations(False)
+            self.assertEqual(face._on_fly_buzz.call_count, 2)
+            self.assertEqual(face._on_fly_stop.call_count, 2)
+
+    def test_fly_buzz_stops_on_canvas_destroy(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["fly"]
+        face._on_fly_buzz = Mock()
+        face._on_fly_stop = Mock()
+        face._start_visitor()
+        face._on_fly_buzz.assert_called_once_with()
+        face.canvas.destroy()
+        face._on_fly_stop.assert_called_once_with()
+
+    def test_other_visitors_do_not_play_fly_buzz(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_fly_buzz = Mock()
+        with patch("face.time.monotonic", return_value=0.0), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ), patch.object(face, "_start_woodpecker"), patch.object(
+            face, "_start_spider"
+        ), patch.object(face, "_start_ants"):
+            for visitor in ("bee", "moth", "butterfly", "bird", "woodpecker", "spider", "ants"):
+                with self.subTest(visitor=visitor):
+                    face._visitor_choices = [visitor]
+                    face._start_visitor()
+                    face.canvas.delete(VISITOR_TAG)
+                    face._visitor_after = None
+            face._on_fly_buzz.assert_not_called()
+
+    def test_flutter_sounds_start_once_and_stop_on_departure_or_disable(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_flutter = Mock()
+        face._on_flutter_stop = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            for index, visitor in enumerate(("moth", "butterfly"), start=1):
+                with self.subTest(visitor=visitor):
+                    now.return_value = 10.0 * index
+                    face._visitor_choices = [visitor]
+                    face._start_visitor()
+                    tick = after.call_args.args[1]
+                    self.assertEqual(face._on_flutter.call_count, index)
+                    now.return_value += VISITOR_FLIGHT_SECONDS / 2
+                    tick()
+                    self.assertEqual(face._on_flutter.call_count, index)
+                    self.assertEqual(face._on_flutter_stop.call_count, index - 1)
+                    now.return_value += VISITOR_FLIGHT_SECONDS / 2
+                    tick()
+                    self.assertEqual(face._on_flutter_stop.call_count, index)
+            now.return_value = 30.0
+            face._visitor_choices = ["butterfly"]
+            face._start_visitor()
+            face.set_animations(False)
+            self.assertEqual(face._on_flutter.call_count, 3)
+            self.assertEqual(face._on_flutter_stop.call_count, 3)
+
+    def test_flutter_stops_on_canvas_destroy(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_flutter = Mock()
+        face._on_flutter_stop = Mock()
+        face._visitor_choices = ["moth"]
+        face._start_visitor()
+        face._on_flutter.assert_called_once_with()
+        face.canvas.destroy()
+        face._on_flutter_stop.assert_called_once_with()
+
+    def test_other_visitors_do_not_flutter(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_flutter = Mock()
+        with patch("face.time.monotonic", return_value=0.0), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ), patch.object(face, "_start_woodpecker"), patch.object(face, "_start_spider"):
+            for visitor in ("bee", "fly", "bird", "woodpecker", "spider"):
+                with self.subTest(visitor=visitor):
+                    face._visitor_choices = [visitor]
+                    face._start_visitor()
+                    face.canvas.delete(VISITOR_TAG)
+                    face._visitor_after = None
+            face._on_flutter.assert_not_called()
 
     def test_moth_finishes_reverse_flight_and_schedules_next_visit(self) -> None:
         face = self.face
@@ -131,7 +321,7 @@ class FlyingVisitorTests(unittest.TestCase):
             self.assertEqual(after.call_args.args[1], face._start_visitor)
             face._visitor_after = None
 
-    def test_visitors_are_shuffled_in_groups_of_four(self) -> None:
+    def test_visitors_are_shuffled_in_groups_of_eight(self) -> None:
         face = self.face
         face.root.after_cancel(face._visitor_after)
         face._visitor_after = None
@@ -144,20 +334,351 @@ class FlyingVisitorTests(unittest.TestCase):
         ), patch(
             "face.random.uniform", return_value=60.0
         ), patch.object(face.root, "after", return_value="visitor-timer") as after:
-            for _ in range(8):
+            for _ in range(16):
                 now.return_value = 0.0
                 face._start_visitor()
                 items = face.canvas.find_withtag(VISITOR_TAG)
-                seen.append(face.canvas.itemcget(items[2], "fill"))
+                spider_body = face.canvas.find_withtag("spider_body")
+                if face.canvas.find_withtag("ant_abdomen"):
+                    seen.append("ants")
+                else:
+                    seen.append(face.canvas.itemcget(
+                        spider_body[0] if spider_body else items[2], "fill"
+                    ))
                 tick = after.call_args.args[1]
-                now.return_value = VISITOR_FLIGHT_SECONDS
+                now.return_value = (
+                    max(ANT_TRAVEL_SECONDS, 2 * SPIDER_TRAVEL_SECONDS
+                        + SPIDER_BUILD_SECONDS + SPIDER_FALL_SECONDS)
+                )
                 tick()
                 self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
             self.assertEqual(shuffle.call_count, 2)
-            expected = {"#e7b733", "#8a7f6a", "#53315f", BIRD_COLORS[-1]}
-            self.assertEqual(set(seen[:4]), expected)
-            self.assertEqual(set(seen[4:]), expected)
+            expected = {
+                "#e7b733", "#667078", "#8a7f6a", "#53315f", BIRD_COLORS[-1],
+                "#252525", "#45334d", "ants",
+            }
+            self.assertEqual(set(seen[:8]), expected)
+            self.assertEqual(set(seen[8:]), expected)
             face._visitor_after = None
+
+    def test_ants_cross_face_in_a_line_in_both_directions(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        with patch("face.time.monotonic", return_value=0.0) as now, patch(
+            "face.random.uniform", return_value=FACE_WIDTH / 2
+        ), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            face._on_bird_tweet = Mock()
+            face._on_bee_buzz = Mock()
+            face._on_flutter = Mock()
+            face._on_woodpecker_peck = Mock()
+            face._on_fly_buzz = Mock()
+            face._on_ants_march = Mock()
+            face._on_ants_stop = Mock()
+            for direction in (-1, 1):
+                with self.subTest(direction=direction), patch(
+                    "face.random.choice", return_value=direction
+                ):
+                    now.return_value = 0.0
+                    face._visitor_choices = ["ants"]
+                    face._start_visitor()
+                    self.assertEqual(face._on_ants_march.call_count, 1 if direction == -1 else 2)
+                    ants = face.canvas.find_withtag("ant_abdomen")
+                    self.assertEqual(len(ants), ANT_COUNT)
+                    items = face.canvas.find_all()
+                    self.assertGreater(
+                        items.index(ants[0]), items.index(face.canvas.find_withtag("tree_trunk")[-1])
+                    )
+                    tick = after.call_args.args[1]
+                    now.return_value = ANT_TRAVEL_SECONDS / 2
+                    tick()
+                    centers = [
+                        ((bounds[0] + bounds[2]) / (2 * FACE_SCALE),
+                         (bounds[1] + bounds[3]) / (2 * FACE_SCALE))
+                        for ant in ants if (bounds := face.canvas.coords(ant))
+                    ]
+                    self.assertEqual(len(centers), ANT_COUNT)
+                    self.assertTrue(all(0 < y < FACE_HEIGHT for _, y in centers))
+                    self.assertTrue(all(abs(x - FACE_WIDTH / 2) <= 2.5 for x, _ in centers))
+                    for first, second in zip(centers, centers[1:]):
+                        self.assertAlmostEqual(first[1] - second[1], direction * ANT_SPACING)
+                    before = centers[0][1]
+                    now.return_value += 1.0
+                    tick()
+                    bounds = face.canvas.coords(ants[0])
+                    after_y = (bounds[1] + bounds[3]) / (2 * FACE_SCALE)
+                    self.assertGreater(direction * (after_y - before), 0)
+                    face.show_next_visitor()
+                    self.assertEqual(face.canvas.find_withtag("ant_abdomen"), ants)
+                    now.return_value = ANT_TRAVEL_SECONDS
+                    tick()
+                    self.assertEqual(face._on_ants_stop.call_count, 1 if direction == -1 else 2)
+                    self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+                    self.assertEqual(after.call_args.args[1], face._start_visitor)
+                    face._visitor_after = None
+            face._on_bird_tweet.assert_not_called()
+            face._on_bee_buzz.assert_not_called()
+            face._on_flutter.assert_not_called()
+            face._on_woodpecker_peck.assert_not_called()
+            face._on_fly_buzz.assert_not_called()
+
+    def test_disabling_animations_cancels_ants(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["ants"]
+        face._on_ants_march = Mock()
+        face._on_ants_stop = Mock()
+        face._start_visitor()
+        face._on_ants_march.assert_called_once_with()
+        pending = face._visitor_after
+        face.set_animations(False)
+        face._on_ants_stop.assert_called_once_with()
+        self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+        self.assertIsNone(face._visitor_after)
+        self.assertNotIn(pending, face.canvas.tk.splitlist(face.canvas.tk.call("after", "info")))
+
+    def test_ant_oval_outlines_use_whole_pixel_widths(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["ants"]
+        face._start_visitor()
+        ovals = [
+            item for item in face.canvas.find_withtag("ants")
+            if face.canvas.type(item) == "oval"
+        ]
+        self.assertEqual(len(ovals), 3 * ANT_COUNT)
+        for item in ovals:
+            width = float(face.canvas.itemcget(item, "width"))
+            self.assertGreaterEqual(width, 1)
+            self.assertTrue(width.is_integer())
+
+    def test_destroy_stops_ant_drumbeat(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["ants"]
+        face._on_ants_march = Mock()
+        face._on_ants_stop = Mock()
+        face._start_visitor()
+        face._on_ants_march.assert_called_once_with()
+        face.canvas.destroy()
+        face._on_ants_stop.assert_called_once_with()
+
+    def test_other_visitors_do_not_play_ant_drumbeat(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_ants_march = Mock()
+        with patch("face.time.monotonic", return_value=0.0), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ), patch.object(face, "_start_woodpecker"), patch.object(face, "_start_spider"):
+            for visitor in ("bee", "fly", "moth", "butterfly", "bird", "woodpecker", "spider"):
+                with self.subTest(visitor=visitor):
+                    face._visitor_choices = [visitor]
+                    face._start_visitor()
+                    face.canvas.delete(VISITOR_TAG)
+                    face._visitor_after = None
+            face._on_ants_march.assert_not_called()
+
+    def test_spider_builds_leaves_and_web_falls_from_either_side(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after:
+            for side in (-1, 1):
+                with self.subTest(side=side), patch(
+                    "face.random.choice", return_value=side
+                ):
+                    now.return_value = 0.0
+                    face._visitor_choices = ["spider"]
+                    face.waiting = face.sleeping = True
+                    last_activity = face._last_activity
+                    face._start_visitor()
+                    body = face.canvas.find_withtag("spider_body")[0]
+                    web = face.canvas.find_withtag("spider_web")
+                    tick = after.call_args.args[1]
+                    initial_x = sum(face.canvas.coords(body)[::2]) / 2
+                    self.assertGreater(side * (initial_x - FACE_WIDTH / 2 * FACE_SCALE), 0)
+                    self.assertTrue(all(face.canvas.itemcget(item, "state") == "hidden" for item in web))
+
+                    now.return_value = SPIDER_TRAVEL_SECONDS + SPIDER_BUILD_SECONDS / 2
+                    tick()
+                    visible = [
+                        item for item in web
+                        if face.canvas.itemcget(item, "state") == "normal"
+                    ]
+                    self.assertGreater(len(visible), 0)
+                    self.assertLess(len(visible), len(web))
+
+                    departure = SPIDER_TRAVEL_SECONDS + SPIDER_BUILD_SECONDS
+                    now.return_value = departure
+                    tick()
+                    self.assertTrue(all(face.canvas.itemcget(item, "state") == "normal" for item in web))
+                    start_web = face.canvas.coords(web[0])
+                    start_positions = {item: face.canvas.coords(item) for item in web}
+                    self.assertEqual(face.canvas.itemcget(web[0], "stipple"), "")
+                    self.assertEqual(face.canvas.itemcget(body, "state"), "")
+                    now.return_value = departure + SPIDER_TRAVEL_SECONDS
+                    tick()
+                    self.assertEqual(face.canvas.itemcget(body, "state"), "hidden")
+                    self.assertEqual(face.canvas.coords(web[0]), start_web)
+                    face.show_next_visitor()
+                    self.assertEqual(face.canvas.find_withtag("spider_web"), web)
+
+                    fall_start = departure + SPIDER_TRAVEL_SECONDS
+                    counts = []
+                    for fraction, stipple in (
+                        (0.1, ""), (0.35, "gray75"), (0.6, "gray50"),
+                        (0.8, "gray25"), (0.95, "gray25"),
+                    ):
+                        now.return_value = fall_start + SPIDER_FALL_SECONDS * fraction
+                        tick()
+                        visible = [
+                            item for item in web
+                            if face.canvas.itemcget(item, "state") == "normal"
+                        ]
+                        counts.append(len(visible))
+                        self.assertEqual(face.canvas.itemcget(web[0], "stipple"), stipple)
+                        if visible:
+                            self.assertGreater(
+                                face.canvas.coords(visible[0])[1],
+                                start_positions[visible[0]][1],
+                            )
+                    self.assertEqual(counts[0], len(web))
+                    self.assertTrue(all(a > b for a, b in zip(counts, counts[1:])))
+                    self.assertEqual(counts[-1], 0)
+                    self.assertTrue(face.waiting)
+                    self.assertTrue(face.sleeping)
+                    self.assertEqual(face._last_activity, last_activity)
+                    now.return_value = departure + SPIDER_TRAVEL_SECONDS + SPIDER_FALL_SECONDS
+                    tick()
+                    self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+                    self.assertEqual(after.call_args.args[1], face._start_visitor)
+                    face._visitor_after = None
+
+    def test_disabling_animations_cancels_spider_and_web(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["spider"]
+        face._start_visitor()
+        pending = face._visitor_after
+        self.assertTrue(face.canvas.find_withtag("spider_web"))
+        face.set_animations(False)
+        self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+        self.assertIsNone(face._visitor_after)
+        self.assertNotIn(pending, face.canvas.tk.splitlist(face.canvas.tk.call("after", "info")))
+
+    def test_woodpecker_lands_pecks_and_flies_away_in_both_directions(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after:
+            for direction in (-1, 1):
+                with self.subTest(direction=direction), patch(
+                    "face.random.choice", return_value=direction
+                ):
+                    now.return_value = 0.0
+                    face._visitor_choices = ["woodpecker"]
+                    face.waiting = face.sleeping = True
+                    last_activity = face._last_activity
+                    face._start_visitor()
+                    body = face.canvas.find_withtag("woodpecker_body")[0]
+                    beak = face.canvas.find_withtag("woodpecker_beak")[0]
+                    tick = after.call_args.args[1]
+                    initial_body = face.canvas.coords(body)
+                    now.return_value = WOODPECKER_FLIGHT_SECONDS
+                    tick()
+                    landed_body = face.canvas.coords(body)
+                    initial_beak = face.canvas.coords(beak)
+                    landing_x = (landed_body[0] + landed_body[2]) / 2
+                    self.assertAlmostEqual(
+                        landing_x, (20 if direction > 0 else FACE_WIDTH - 20) * FACE_SCALE
+                    )
+                    self.assertGreater(
+                        direction * (landed_body[0] - initial_body[0]), 0
+                    )
+                    now.return_value += 1 / 6
+                    tick()
+                    self.assertEqual(face.canvas.coords(body), landed_body)
+                    pecking_beak = face.canvas.coords(beak)
+                    self.assertGreater(
+                        direction * (pecking_beak[2] - initial_beak[2]), 0
+                    )
+                    now.return_value = WOODPECKER_FLIGHT_SECONDS + WOODPECKER_PECK_SECONDS
+                    tick()
+                    self.assertEqual(face.canvas.coords(body), landed_body)
+                    now.return_value += WOODPECKER_FLIGHT_SECONDS / 2
+                    tick()
+                    self.assertGreater(
+                        direction * (face.canvas.coords(body)[0] - landed_body[0]), 0
+                    )
+                    self.assertTrue(face.waiting)
+                    self.assertTrue(face.sleeping)
+                    self.assertEqual(face._last_activity, last_activity)
+                    now.return_value = (
+                        2 * WOODPECKER_FLIGHT_SECONDS + WOODPECKER_PECK_SECONDS
+                    )
+                    tick()
+                    self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+                    self.assertEqual(after.call_args.args[1], face._start_visitor)
+                    face._visitor_after = None
+
+    def test_disabling_animations_cancels_woodpecker(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["woodpecker"]
+        face._start_visitor()
+        pending = face._visitor_after
+        self.assertTrue(face.canvas.find_withtag("woodpecker_body"))
+        face.set_animations(False)
+        self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+        self.assertIsNone(face._visitor_after)
+        self.assertNotIn(pending, face.canvas.tk.splitlist(face.canvas.tk.call("after", "info")))
+
+    def test_woodpecker_sound_starts_only_while_pecking_and_stops(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._visitor_choices = ["woodpecker"]
+        face._on_woodpecker_peck = Mock()
+        face._on_woodpecker_stop = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch(
+            "face.random.choice", return_value=1
+        ), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            face._start_visitor()
+            tick = after.call_args.args[1]
+            face._on_woodpecker_peck.assert_not_called()
+            now.return_value = WOODPECKER_FLIGHT_SECONDS
+            tick()
+            tick()
+            face._on_woodpecker_peck.assert_called_once_with()
+            face._on_woodpecker_stop.assert_not_called()
+            now.return_value += WOODPECKER_PECK_SECONDS
+            tick()
+            face._on_woodpecker_stop.assert_called_once_with()
+
+            now.return_value = 10.0
+            face._visitor_choices = ["woodpecker"]
+            face._start_visitor()
+            tick = after.call_args.args[1]
+            now.return_value += WOODPECKER_FLIGHT_SECONDS
+            tick()
+            face.set_animations(False)
+            self.assertEqual(face._on_woodpecker_peck.call_count, 2)
+            self.assertEqual(face._on_woodpecker_stop.call_count, 2)
+            self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
 
     def test_visit_delay_is_random_between_one_and_five_minutes(self) -> None:
         face = self.face
@@ -204,7 +725,7 @@ class FlyingVisitorTests(unittest.TestCase):
         ), patch("face.random.uniform", return_value=60.0), patch.object(
             face.root, "after", return_value="visitor-timer"
         ) as after:
-            for visitor in ("bee", "moth", "butterfly"):
+            for visitor in ("bee", "fly", "moth", "butterfly"):
                 for direction in (-1, 1):
                     with self.subTest(visitor=visitor, direction=direction), patch(
                         "face.random.choice",
@@ -235,6 +756,78 @@ class FlyingVisitorTests(unittest.TestCase):
                         self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
                         self.assertEqual(after.call_args.args[1], face._start_visitor)
                         face._visitor_after = None
+
+    def test_bird_tweets_once_during_flight_and_stops_when_disabled(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_bird_tweet = Mock()
+        face._on_bird_stop = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            face._visitor_choices = ["bird"]
+            face._start_visitor()
+            tick = after.call_args.args[1]
+            now.return_value = 0.9
+            tick()
+            face._on_bird_tweet.assert_not_called()
+            now.return_value = 1.0
+            tick()
+            tick()
+            face._on_bird_tweet.assert_called_once_with()
+            face.set_animations(False)
+            face._on_bird_stop.assert_called_once_with()
+
+    def test_bird_sound_stops_on_departure_and_canvas_destroy(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_bird_tweet = Mock()
+        face._on_bird_stop = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            face._visitor_choices = ["bird"]
+            face._start_visitor()
+            tick = after.call_args.args[1]
+            now.return_value = 1.0
+            tick()
+            now.return_value = VISITOR_FLIGHT_SECONDS
+            tick()
+            face._on_bird_stop.assert_called_once_with()
+            now.return_value = 10.0
+            face._visitor_choices = ["bird"]
+            face._start_visitor()
+            tick = after.call_args.args[1]
+            now.return_value = 11.0
+            tick()
+            face.canvas.destroy()
+            self.assertEqual(face._on_bird_tweet.call_count, 2)
+            self.assertEqual(face._on_bird_stop.call_count, 2)
+
+    def test_other_visitors_do_not_tweet(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_bird_tweet = Mock()
+        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face, "_start_woodpecker"), patch.object(
+            face, "_start_spider"
+        ):
+            for visitor in ("bee", "fly", "moth", "butterfly", "woodpecker", "spider"):
+                with self.subTest(visitor=visitor):
+                    now.return_value = 0.0
+                    face._visitor_choices = [visitor]
+                    face._start_visitor()
+                    if visitor in ("bee", "fly", "moth", "butterfly"):
+                        tick = after.call_args.args[1]
+                        now.return_value = 1.0
+                        tick()
+                        face.canvas.delete(VISITOR_TAG)
+                        face._visitor_after = None
+            face._on_bird_tweet.assert_not_called()
 
     def test_birds_never_loop_even_when_random_would_select_one(self) -> None:
         face = self.face
@@ -353,8 +946,11 @@ class FlyingVisitorTests(unittest.TestCase):
 
     def test_destroy_cancels_visitor_callback(self) -> None:
         pending = self.face._visitor_after
+        self.face._woodpecker_sound_active = True
+        self.face._on_woodpecker_stop = Mock()
         self.face.canvas.destroy()
         self.assertIsNone(self.face._visitor_after)
+        self.face._on_woodpecker_stop.assert_called_once_with()
         self.assertNotIn(pending, self.root.tk.splitlist(self.root.tk.call("after", "info")))
 
 
@@ -466,17 +1062,22 @@ class NoseAnimationTests(unittest.TestCase):
     def test_nose_offset_moves_tip_but_not_bridge(self) -> None:
         face = GreenManFace.__new__(GreenManFace)
         face._nose_item = 1
+        face._nose_highlight = 2
         face.canvas = Mock()
 
         face._set_nose(0.0)
-        neutral = face.canvas.coords.call_args.args
+        neutral = [call.args for call in face.canvas.coords.call_args_list]
+        face.canvas.coords.reset_mock()
         face._set_nose(1.0)
-        twitch = face.canvas.coords.call_args.args
+        twitch = [call.args for call in face.canvas.coords.call_args_list]
 
-        self.assertEqual(twitch[:3], neutral[:3])
-        for index in range(3, len(neutral), 2):
-            self.assertAlmostEqual(twitch[index] - neutral[index], FACE_SCALE)
-            self.assertEqual(twitch[index + 1], neutral[index + 1])
+        for neutral_part, twitch_part in zip(neutral, twitch):
+            self.assertEqual(twitch_part[:3], neutral_part[:3])
+            for index in range(3, len(neutral_part), 2):
+                self.assertAlmostEqual(
+                    twitch_part[index] - neutral_part[index], FACE_SCALE
+                )
+                self.assertEqual(twitch_part[index + 1], neutral_part[index + 1])
 
 
 class SleepAnimationTests(unittest.TestCase):
@@ -1041,6 +1642,37 @@ class GreenManFaceTests(unittest.TestCase):
         if self.face._mouth_after is not None:
             self.root.after_cancel(self.face._mouth_after)
         self.root.destroy()
+
+    def test_face_is_25_percent_larger_in_both_dimensions(self) -> None:
+        self.face.canvas.pack()
+        self.root.update_idletasks()
+        expected_size = round(226 * 1.25)
+        self.assertEqual(self.face.canvas.winfo_width(), expected_size)
+        self.assertEqual(self.face.canvas.winfo_height(), expected_size)
+        left, top, right, bottom = self.face.canvas.coords(
+            self.face.canvas.find_withtag("tree_trunk")[0]
+        )
+        self.assertAlmostEqual(right - left, 116 * 226 / 130 * 1.25)
+        self.assertAlmostEqual(bottom - top, 226 * 1.25)
+
+    def test_trunk_spans_canvas_behind_shaded_face(self) -> None:
+        canvas = self.face.canvas
+        trunk = canvas.find_withtag("tree_trunk")
+        shading = canvas.find_withtag("face_shading")
+        self.assertTrue(trunk)
+        self.assertGreater(len(shading), 1)
+        left, top, right, bottom = canvas.coords(trunk[0])
+        self.assertAlmostEqual(left, (FACE_WIDTH / 2 - 58) * FACE_SCALE)
+        self.assertAlmostEqual(right, (FACE_WIDTH / 2 + 58) * FACE_SCALE)
+        self.assertEqual(top, 0)
+        self.assertAlmostEqual(bottom, FACE_HEIGHT * FACE_SCALE)
+        items = canvas.find_all()
+        self.assertLess(items.index(trunk[-1]), items.index(shading[0]))
+        self.assertLess(items.index(shading[-1]), items.index(self.face._nose_item))
+        self.assertNotEqual(
+            canvas.itemcget(shading[0], "fill"),
+            canvas.itemcget(shading[-1], "fill"),
+        )
 
     def test_speaking_opens_mouth_and_stopping_closes_it(self) -> None:
         closed_height = self.face.mouth_level
