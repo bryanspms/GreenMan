@@ -15,8 +15,276 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
-from speech import SpeechPlayer, compute_speech_envelope, prepare_text_for_speech
+from speech import SoundEffectPlayer, SpeechPlayer, compute_speech_envelope, prepare_text_for_speech
 import speech_dispatcher_helper
+
+
+class SoundEffectTests(unittest.TestCase):
+    @staticmethod
+    def _write_test_wav(path: Path) -> None:
+        with wave.open(str(path), "wb") as audio:
+            audio.setnchannels(2)
+            audio.setsampwidth(2)
+            audio.setframerate(22050)
+            audio.writeframes(struct.pack(
+                "<8h", -32768, -20000, -4, -1, 0, 4, 20000, 32767
+            ))
+
+    def test_fly_buzz_is_distinct_and_lasts_for_the_flight(self) -> None:
+        from face import VISITOR_FLIGHT_SECONDS
+
+        path = Path(__file__).parent / "assets" / "fly-buzz.wav"
+        with wave.open(str(path), "rb") as audio:
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getsampwidth(), 2)
+            rate = audio.getframerate()
+            self.assertEqual(audio.getnframes(), VISITOR_FLIGHT_SECONDS * rate)
+            samples = struct.unpack(
+                f"<{audio.getnframes()}h", audio.readframes(audio.getnframes())
+            )
+        self.assertLess(max(map(abs, samples)), 3277)
+        middle = samples[2 * rate:3 * rate]
+        self.assertGreater(max(map(abs, middle)), 500)
+        self.assertLess(max(map(abs, samples[:rate // 10])), max(map(abs, middle)))
+        self.assertLess(max(map(abs, samples[-rate // 10:])), max(map(abs, middle)))
+        self.assertNotEqual(path.read_bytes(), (path.parent / "bee-buzz.wav").read_bytes())
+
+    def test_ant_drumbeat_is_fast_high_and_lasts_for_the_march(self) -> None:
+        from face import ANT_TRAVEL_SECONDS
+
+        path = Path(__file__).parent / "assets" / "ants-drum.wav"
+        with wave.open(str(path), "rb") as audio:
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getsampwidth(), 2)
+            rate = audio.getframerate()
+            self.assertEqual(audio.getnframes(), ANT_TRAVEL_SECONDS * rate)
+            samples = struct.unpack(
+                f"<{audio.getnframes()}h", audio.readframes(audio.getnframes())
+            )
+        self.assertLess(max(map(abs, samples)), 8192)
+        width = round(0.02 * rate)
+        for beat in range(6):
+            start = round((1 + beat / 6) * rate)
+            strike = samples[start:start + width]
+            gap = samples[start + round(0.11 * rate):start + round(0.11 * rate) + width]
+            self.assertGreater(sum(map(abs, strike)), 3 * sum(map(abs, gap)))
+            crossings = sum(a * b < 0 for a, b in zip(strike, strike[1:]))
+            self.assertGreater(crossings, 25)
+
+    def test_flutter_is_soft_and_lasts_for_the_flight(self) -> None:
+        path = Path(__file__).parent / "assets" / "flutter.wav"
+        with wave.open(str(path), "rb") as audio:
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getsampwidth(), 2)
+            rate = audio.getframerate()
+            self.assertEqual(audio.getnframes(), 5 * rate)
+            samples = struct.unpack(
+                f"<{audio.getnframes()}h", audio.readframes(audio.getnframes())
+            )
+        middle = samples[2 * rate:3 * rate]
+        self.assertLess(max(map(abs, samples)), 3277)
+        self.assertGreater(max(map(abs, middle)), 200)
+        self.assertLess(max(map(abs, samples[:rate // 10])), max(map(abs, middle)))
+        self.assertLess(max(map(abs, samples[-rate // 10:])), max(map(abs, middle)))
+        width = rate // 50
+        levels = [
+            math.sqrt(sum(x * x for x in middle[i:i + width]) / width)
+            for i in range(0, len(middle) - width, width)
+        ]
+        self.assertGreater(max(levels), 2 * min(levels))
+
+    def test_bee_buzz_is_soft_and_lasts_for_the_flight(self) -> None:
+        path = Path(__file__).parent / "assets" / "bee-buzz.wav"
+        with wave.open(str(path), "rb") as audio:
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getsampwidth(), 2)
+            rate = audio.getframerate()
+            self.assertEqual(audio.getnframes(), 5 * rate)
+            samples = struct.unpack(
+                f"<{audio.getnframes()}h", audio.readframes(audio.getnframes())
+            )
+        self.assertLess(max(map(abs, samples)), 3277)
+        middle = samples[2 * rate:3 * rate]
+        self.assertGreater(max(map(abs, middle)), 500)
+        self.assertLess(max(map(abs, samples[:rate // 10])), max(map(abs, middle)))
+        self.assertLess(max(map(abs, samples[-rate // 10:])), max(map(abs, middle)))
+
+    def test_bird_tweet_clips_are_distinct_short_wavs(self) -> None:
+        clips = []
+        for number in range(1, 6):
+            path = Path(__file__).parent / "assets" / f"bird-tweet-{number}.wav"
+            with wave.open(str(path), "rb") as audio:
+                self.assertEqual(audio.getnchannels(), 1)
+                self.assertEqual(audio.getsampwidth(), 2)
+                self.assertLess(audio.getnframes() / audio.getframerate(), 2.0)
+                samples = audio.readframes(audio.getnframes())
+                self.assertGreater(max(samples), 0)
+                clips.append(samples)
+        self.assertEqual(len(set(clips)), 5)
+
+    def test_woodpecker_clip_matches_peck_animation(self) -> None:
+        path = Path(__file__).parent / "assets" / "woodpecker-peck.wav"
+        with wave.open(str(path), "rb") as audio:
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getsampwidth(), 2)
+            rate = audio.getframerate()
+            self.assertEqual(audio.getnframes(), 3 * rate)
+            samples = struct.unpack(
+                f"<{audio.getnframes()}h", audio.readframes(audio.getnframes())
+            )
+        for index in range(9):
+            start = round(index * rate / 3)
+            end = round((index + 1) * rate / 3)
+            peak = max(range(start, end), key=lambda position: abs(samples[position]))
+            self.assertAlmostEqual(peak / rate, (index + 0.5) / 3, delta=0.01)
+            self.assertGreater(abs(samples[peak]), 1000)
+
+    def test_audio_player_runs_independently_and_reports_failures(self) -> None:
+        errors = Mock()
+        player = SoundEffectPlayer(errors)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "peck.wav"
+            self._write_test_wav(path)
+            original = path.read_bytes()
+            with patch.object(
+                SpeechPlayer, "audio_player", return_value=("/usr/bin/aplay", [])
+            ), patch("speech.subprocess.Popen") as popen:
+                process = popen.return_value
+                process.returncode = 0
+                process.communicate.return_value = (None, b"")
+                player._play(path, Event())
+                popen.assert_called_once_with(
+                    ["/usr/bin/aplay", "-"], stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                wav_data = process.communicate.call_args.kwargs["input"]
+                with wave.open(io.BytesIO(wav_data), "rb") as audio:
+                    self.assertEqual(audio.getnchannels(), 2)
+                    self.assertEqual(audio.getframerate(), 22050)
+                    self.assertEqual(
+                        struct.unpack("<8h", audio.readframes(4)),
+                        (-24576, -15000, -3, -1, 0, 3, 15000, 24575),
+                    )
+                self.assertEqual(path.read_bytes(), original)
+                errors.assert_not_called()
+                process.returncode = 1
+                process.communicate.return_value = (None, b"audio device unavailable")
+                player._play(path, Event())
+                errors.assert_called_once_with(
+                    "Audio player exited with status 1. audio device unavailable"
+                )
+
+    def test_paplay_reads_attenuated_audio_from_stdin(self) -> None:
+        errors = Mock()
+        player = SoundEffectPlayer(errors)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "peck.wav"
+            self._write_test_wav(path)
+            with patch.object(
+                SpeechPlayer, "audio_player", return_value=("/usr/bin/paplay", [])
+            ), patch("speech.subprocess.Popen") as popen:
+                popen.return_value.returncode = 0
+                popen.return_value.communicate.return_value = (None, b"")
+                player._play(path, Event())
+                popen.assert_called_once_with(
+                    ["/usr/bin/paplay"], stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                self.assertTrue(popen.return_value.communicate.call_args.kwargs["input"])
+                errors.assert_not_called()
+
+    def test_invalid_or_unsupported_wav_is_reported(self) -> None:
+        errors = Mock()
+        player = SoundEffectPlayer(errors)
+        with TemporaryDirectory() as folder, patch.object(
+            SpeechPlayer, "audio_player", return_value=("/usr/bin/aplay", [])
+        ), patch("speech.subprocess.Popen") as popen:
+            path = Path(folder) / "bad.wav"
+            path.write_bytes(b"not a wav")
+            player._play(path, Event())
+            self.assertIn("Could not play sound", errors.call_args.args[0])
+            errors.reset_mock()
+            with wave.open(str(path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(1)
+                audio.setframerate(22050)
+                audio.writeframes(b"\x80")
+            player._play(path, Event())
+            errors.assert_called_once_with(
+                "Could not play sound: Sound effects must be 16-bit PCM WAV files."
+            )
+            popen.assert_not_called()
+
+    def test_stop_cancels_running_audio_and_missing_player_is_reported(self) -> None:
+        errors = Mock()
+        player = SoundEffectPlayer(errors)
+        event = Event()
+        player._cancel_event = event
+        player._process = Mock()
+        player._process.poll.return_value = None
+        player.stop()
+        self.assertTrue(event.is_set())
+        player._process.terminate.assert_called_once_with()
+        with TemporaryDirectory() as folder, patch.object(
+            SpeechPlayer, "audio_player", return_value=None
+        ):
+            path = Path(folder) / "peck.wav"
+            path.touch()
+            player._play(path, Event())
+        errors.assert_called_once_with(
+            "Could not play sound: Install pw-play, paplay, aplay, or ffplay."
+        )
+
+    def test_missing_sound_and_thread_start_failure_are_reported(self) -> None:
+        errors = Mock()
+        player = SoundEffectPlayer(errors)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "missing.wav"
+            player._play(path, Event())
+        self.assertIn("Sound file not found", errors.call_args.args[0])
+        errors.reset_mock()
+        with patch("speech.threading.Thread") as thread:
+            thread.return_value.start.side_effect = RuntimeError("thread unavailable")
+            player.play(path)
+        errors.assert_called_once_with(
+            "Could not start sound playback: thread unavailable"
+        )
+        self.assertIsNone(player._cancel_event)
+
+    def test_stop_cancels_active_worker_without_reporting_failure(self) -> None:
+        errors = Mock()
+        player = SoundEffectPlayer(errors)
+        started = Event()
+        finished = Event()
+        worker_done = Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.returncode = -15
+        process.communicate.side_effect = lambda **kwargs: (
+            started.set(), finished.wait(2), (None, b"terminated")
+        )[-1]
+        process.terminate.side_effect = finished.set
+        run = player._play
+
+        def finish_worker(path: Path, cancel_event: Event) -> None:
+            try:
+                run(path, cancel_event)
+            finally:
+                worker_done.set()
+
+        with TemporaryDirectory() as folder, patch.object(
+            SpeechPlayer, "audio_player", return_value=("/usr/bin/aplay", [])
+        ), patch("speech.subprocess.Popen", return_value=process), patch.object(
+            player, "_play", side_effect=finish_worker
+        ):
+            path = Path(folder) / "peck.wav"
+            self._write_test_wav(path)
+            player.play(path)
+            self.assertTrue(started.wait(2))
+            player.stop()
+            self.assertTrue(worker_done.wait(2))
+            process.terminate.assert_called_once_with()
+        errors.assert_not_called()
 
 
 class SpeechTextTests(unittest.TestCase):

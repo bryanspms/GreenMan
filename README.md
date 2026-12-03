@@ -15,10 +15,12 @@
 - [GNOME Wayland Window Control (optional)](#gnome-wayland-window-control-optional)
 - [Microphone Dictation](#microphone-dictation)
 - [Usage](#usage)
+  - [Input Text Box Switches](#input-text-box-switches)
   - [Response Formatting with Markdown](#response-formatting-with-markdown)
   - [Dataset Recording, Export, and Fine-Tuning](#dataset-recording-export-and-fine-tuning)
   - [Animated face](#animated-face)
   - [Performance](#performance)
+  - [Operational Limits](#operational-limits)
 - [Project Layout](#project-layout)
 - [Safety and Privacy](#safety-and-privacy)
 - [Testing](#testing)
@@ -70,42 +72,64 @@ to play manually; the AI Chess study does.
 ## <span style="color: #2f6b3f;">Architecture</span>
 
 ```mermaid
-flowchart LR
+flowchart TB
     User[User]
     subgraph App[Green Man]
-        UI[Tkinter UI]
-        Face[Animated face - face.py]
-        Speech[Speech player - speech.py]
-        Turn[Query worker]
-        Guard[Mode checks and approvals]
-        Files[Workspace tools]
-        Desktop[Desktop tools]
-        Wayland[Wayland portal adapter]
-        Status[Progress and system status]
+        UI[Tkinter interface]
+        Markdown[Markdown transcript]
+        Reader[Document reader]
+        Face[Animated face]
+        Speech[Speech player]
+        Turn[Turn coordinator]
+        Policy[Modes, tool policy, and approvals]
+        Tools[Workspace and desktop tools]
+        Memory[Persistent memory and action lessons]
+        Preferences[User preferences]
+        Recorder[Approved-action recorder]
+        Apps[Application discovery and launch]
+        Windows[GNOME and accessibility window adapters]
+        Portal[Wayland portal adapter]
+        Status[Progress, model, and system status]
     end
     Ollama[Local Ollama API]
     Workspace[Selected workspace]
-    Portal[XDG Desktop Portal]
-    PipeWire[PipeWire / GStreamer]
-    Linux[Linux desktop session]
+    Data[Local XDG data]
+    XDG[XDG Desktop Portal]
+    PipeWire[PipeWire]
+    Desktop[Linux desktop and installed applications]
 
     User --> UI
+    UI --> Reader
+    Reader --> Speech
+    UI --> Markdown
     UI --> Turn
     UI --> Face
-    UI --> Speech
+    Turn --> Speech
     Speech -- audio levels --> Face
+    UI --> Preferences
+    Preferences --> UI
+    UI -- /remember, /forget, /memories --> Memory
+    Memory --> Turn
     Turn <--> Ollama
-    Turn --> Guard
-    Guard --> Files
-    Guard --> Desktop
-    Files <--> Workspace
-    Desktop --> Linux
-    Desktop --> Wayland
-    Wayland <--> Portal
-    Wayland <--> PipeWire
+    Turn --> Policy
+    Policy -- approved tool calls --> Tools
+    Tools <--> Workspace
+    Tools --> Apps
+    Tools --> Windows
+    Tools --> Portal
+    Apps --> Desktop
+    Windows --> Desktop
+    Portal <--> XDG
+    XDG <--> PipeWire
+    XDG <--> Desktop
+    Tools -- outcomes and reusable lessons --> Memory
+    Policy -- approved examples, when recording is enabled --> Recorder
+    Memory <--> Data
+    Preferences <--> Data
+    Recorder <--> Data
+    Turn --> Markdown
     Status --> UI
 ```
-![GreenMan Architecture](assets/greenManArchitecture.gif)
 
 [Back to TOC](#table-of-contents)
 
@@ -329,12 +353,17 @@ downloading a Vosk model and placing its extracted folder at that path.
 ## <span style="color: #2f6b3f;">Usage</span>
 
 1. Choose a workspace folder.
-2. Select an assistant mode:
+2. Select an assistant mode from the **Assistant mode** dropdown:
    - Questions only
    - Screenshot
    - Desktop control
    - Workspace files
    - Run command
+   - Coding project
+
+   Green Man remembers the last selected mode; the default is **Questions only**.
+   **Screenshot** and **Desktop control** are available when the selected
+   model supports both vision and tool calling.
 
    In **Workspace files** mode, file tool paths are relative to the selected
    workspace; `.` means the workspace root. Paths outside it are blocked.
@@ -369,22 +398,41 @@ downloading a Vosk model and placing its extracted folder at that path.
 
      ```mermaid
      flowchart TD
-         A[Request to open, find, interact with, or close an app] --> B{Requested action}
-         B -- Open --> C[list_applications]
-         C --> D[Select installed app]
-         D --> E[Approve launch in Green Man]
-         E --> F[launch_application]
-         F --> G[list_windows to verify]
-         B -- Find, interact, or close --> H[list_windows]
-         H --> I[Match application and window title]
-         I --> J{Requested action}
-         J -- Close --> K[Approve exact window title]
-         K --> L[GNOME close request or accessibility focus and close shortcut]
-         L --> M[list_windows to check whether the window remains]
-         J -- Interact --> N[Approve and activate window]
-         N --> O[Capture fresh screenshot]
-         O --> P[Approve visual click or typing]
-         P --> Q[Inspect verification screenshot]
+         A[Desktop-control request] --> B{Action}
+         B -- Open app --> C[list_applications]
+         C --> D[Resolve one installed application]
+         D --> E{Approve launch?}
+         E -- No --> Z[Stop without launching]
+         E -- Yes --> F[launch_application]
+         F --> G[list_windows to identify and verify the opened window]
+
+         B -- Find, close, or interact --> H[list_windows]
+         H --> I[Match exact title, application, or unambiguous fuzzy result]
+         I --> J{Action}
+
+         J -- Close --> K{Approve exact window?}
+         K -- No --> Z
+         K -- Yes --> L[Use GNOME Shell extension when available]
+         L --> M{GNOME close available?}
+         M -- No --> N[Activate through accessibility and send close shortcut]
+         M -- Yes --> O[Send close request]
+         N --> P[list_windows to check whether the window remains]
+         O --> P
+
+         J -- Interact --> Q{Approve activation?}
+         Q -- No --> Z
+         Q -- Yes --> R[Activate or focus the selected window]
+         R --> S[Capture a fresh screenshot]
+         S --> T[Model chooses coordinates or text for the next action]
+         T --> U{Approve click, typing, or key input?}
+         U -- No --> Z
+         U -- Yes --> V[Send input through the approved desktop adapter]
+         V --> W[Capture verification screenshot]
+         W --> X[Inspect the result before continuing]
+
+         G --> Y[Optionally record the approved action and learn a reusable outcome]
+         P --> Y
+         X --> Y
      ```
 
    To ask about an image, drop one PNG, JPEG, or WebP file onto the message
@@ -394,7 +442,10 @@ downloading a Vosk model and placing its extracted folder at that path.
    The dropdown lists models installed on the configured Ollama server, even
    if they are not currently loaded into memory. It refreshes at startup, when
    opened, and when the API URL changes. Newly installed models may take a moment
-   to appear; reopen the list if necessary.
+   to appear; reopen the list if necessary. The list shows each model's reported
+   capabilities, such as **vision** and **tools**, as they become available.
+   If a check fails, the model is marked **capabilities unavailable** and the
+   status shows the error.
    Green Man checks the model capabilities reported by Ollama. It disables
    **Screenshot** and **Desktop control** when Ollama reports that vision or
    tool-calling support is missing. **view_image** is omitted from **Workspace
@@ -436,12 +487,23 @@ Click **View History** (beside **Edit system prompt…**) to see every request s
 during the current session, numbered and time-stamped. The history is kept in
 memory only: it survives **New chat** but is cleared when Green Man closes.
 
-Green Man can save durable, local facts with `/remember ...`, remove them with
-`/forget ...`, and list them with `/memories`. The assistant can also use its
-`remember_fact` tool for stable preferences, project context, corrections, and
-repeatable workflows when those details are useful in future sessions. Green Man
-does not save raw conversation history or secrets automatically. At most 12
-relevant memories are selected for each request, and the full store is kept at
+### <span style="color: #2f6b3f;">Input Text Box Switches</span>
+
+Switches entered in the message box are local commands and are handled without
+sending the command to Ollama. Start the switch with `/` as the first
+non-whitespace character. Switch names are case-sensitive.
+
+| Switch | Syntax | Description | Example |
+| --- | --- | --- | --- |
+| `/remember` | `/remember <fact>` | Saves a durable fact for future sessions. Entering the same fact again reinforces the existing memory instead of creating a duplicate. | `/remember I prefer concise answers.` |
+| `/forget` | `/forget <ID or text>` | Removes every memory whose ID exactly matches the value or whose fact contains the supplied text. Matching ignores case. | `/forget concise answers` |
+| `/memories` | `/memories` | Displays the most recent 50 saved memories, including each memory's ID, category, and use count. | `/memories` |
+
+The assistant can also use its `remember_fact` tool for stable preferences,
+project context, corrections, and repeatable workflows when those details are
+useful in future sessions. Green Man does not save raw conversation history or
+secrets automatically. Up to 40 relevant memories are selected for each
+request (within a 6,000-character cap), and the full store is kept at
 `~/.local/share/local-green-man-assistant/memories.json` under the standard
 XDG data directory.
 
@@ -601,9 +663,14 @@ The outfit updates if the month changes while he is asleep and disappears when
 he wakes.
 Mouse or keyboard activity interrupts this sequence or wakes him. He stays
 awake while loading a model, waiting for a response, recording, or speaking,
-and the idle countdown restarts when those activities finish. Press
-**Ctrl+Shift+Z** in the main window to start the same sleep sequence without
-waiting; the shortcut respects the animation setting and active states.
+and the idle countdown restarts when those activities finish.
+
+With the main window focused, these hidden shortcuts trigger animations:
+
+| Shortcut | Animation | Conditions |
+| --- | --- | --- |
+| **Ctrl+Shift+Z** | Start the usual blink-and-yawn sleep sequence immediately. | Animations must be enabled; Green Man must not already be sleeping, falling asleep, loading, waiting, recording, or speaking. Subsequent mouse or keyboard activity interrupts or wakes him. |
+| **Ctrl+Shift+A** | Preview the next visitor: a bee, fly, moth, butterfly, bird, woodpecker, spider, or ants. | Animations must be enabled; nothing happens while another visitor or its web is present. |
 
 His eyes also show what the app is doing:
 
@@ -639,18 +706,33 @@ is not required. Piper pitch processing preserves the approximate speech speed.
 
 Untick **Green Man Animations** (beside **Read responses aloud**) to keep the face
 still and neutral: no blinking, nose twitching, glancing, sleep animation, lip
-movement, colored eyes, or occasional flying bee, moth, butterfly, or bird. The
-choice is saved in local preferences; it is on by default. The visitors appear
-in a random order, with each appearing once before the order is shuffled again.
+movement, colored eyes, or occasional bee, fly, moth, butterfly, bird, woodpecker,
+spider, or ants. The choice is saved in local preferences; it is on by default.
+The visitors appear in a random order, with each appearing once before the order
+is shuffled again.
 The same visitor can appear twice in a row across two shuffled groups.
 The bird flaps its wings and can be blue, red, yellow, black, or brown. A new
 visitor arrives after a random delay of one to five minutes, starting after the
-previous flight finishes. The bee, moth, and butterfly occasionally perform a
-loop-de-loop; the bird does not. They can fly across the face in any state
-without interrupting his activity. To preview the next visitor, press
-**Ctrl+Shift+A** in the main window. The shortcut respects the animation setting
-and does nothing while a visitor is already flying; press it again after the
-flight finishes.
+previous visit finishes. The bee, fly, moth, and butterfly occasionally perform a
+loop-de-loop; the birds do not. The woodpecker lands on the tree, pecks for
+three seconds, and flies away. The spider arrives from either side, builds a
+web, and leaves before the web falls and dissolves. A line of 20 ants travels
+up or down the tree across Green Man's face. Visitors can appear in any
+state without interrupting his activity. The bee and fly buzz during their
+flight, the moth and butterfly flutter, the flying bird gives one of five
+randomly selected tweets, the woodpecker plays a pecking sound while it
+pecks, and the ants march to a fast, high-pitched drumbeat.
+These local visitor sounds are independent of
+**Read responses aloud** and **Speech volume**, and stop when animations are
+disabled. Their playback level is 75% of their original level, before the
+computer's system volume is applied. Playback requires `pw-play`, `paplay`,
+`aplay`, or `ffplay`; errors appear in the status line. The pecking sound is
+adapted from E1754's
+[Pileated Woodpecker recording](https://commons.wikimedia.org/wiki/File:Pileated_Woodpecker.webm)
+([CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)); a tap was
+filtered and repeated to match the animation. The five tweets are filtered
+excerpts from Jidanni's [huamei calls](https://commons.wikimedia.org/wiki/File:Upbeat_huamei_bird_calling.oga)
+(CC0 1.0). The bee and fly buzzes, flutter, and ant drumbeat are synthesized.
 
 With a Piper voice, the mouth follows the loudness of the generated audio, so it
 matches the actual speech. With the **System voice** engines (`espeak-ng`,
@@ -667,19 +749,10 @@ followed by a fresh screenshot; window launches and title-based closes are
 checked with window listings. The `press_key` tool can request a hold of 0.02
 to 2 seconds instead of a short tap; desktop action approval still applies.
 Input goes to the currently focused window. Ordinary Desktop control is not a
-continuous game-playing mode and remains subject to its tool-round limit. The
-separately enabled AI study modes (Pong/Chess) use their own loops. Speed depends on the model running on a GPU.
-Check with `ollama ps`: the PROCESSOR column should show GPU, not `100% CPU`.
-The **Image context** dropdown selects the context size for image requests to
-Green Man's configured Qwen model variants (including attached images and
-screenshots). The default is 16,384 tokens; the choice is saved locally, takes
-effect for subsequent image requests immediately, and is restored on restart.
-Smaller values may reduce memory use, but leave less room for image and text
-context. The `GREENMAN_IMAGE_CONTEXT_TOKENS` environment variable sets the
-default when no valid choice is saved; accepted values are 2048, 4096, 8192,
-16384, and 32768. Tool-call replies that include an image are capped at 1,024
-tokens to keep memory use and runaway replies down. Other models and text-only
-requests do not use this image-specific context setting.
+continuous game-playing mode and remains subject to the limits below. The
+separately enabled AI study modes (Pong/Chess) use their own loops. Speed depends
+on the model running on a GPU. Check with `ollama ps`: the PROCESSOR column
+should show GPU, not `100% CPU`.
 
 On older NVIDIA cards (for example Pascal, such as a GTX 1070), a recent Ollama
 may pick its CUDA 13 backend, which does not support them, and silently fall back
@@ -700,28 +773,76 @@ used. Smaller models such as `qwen3-vl:4b-instruct` fit fully on an 8 GB GPU.
 
 [Back to TOC](#table-of-contents)
 
+### <span style="color: #2f6b3f;">Operational Limits</span>
+
+These limits are enforced by Green Man. A token budget is a maximum amount the
+model may generate, not a requirement to use the full amount.
+
+| Area | Limit | Notes |
+|------|-------|-------|
+| File reads | 1,000,000 bytes (1 MB) | `read_file` rejects larger UTF-8 text files. |
+| Attached or viewed images | 10,000,000 bytes (10 MB) | Images may use PNG, JPEG, or WebP formats. |
+| Screenshots | 1,024 pixels on the longest edge | Larger captures are resized before they are sent to the model. |
+| Batch file writes | 1-50 files per `write_files` call | The `files` list must be non-empty, and every entry needs `path` and `content`. Use `write_file` for large or existing source files. |
+| Text response output | 4,096 tokens | Applies to ordinary text and image responses. |
+| General tool-call output | 2,048 tokens | Applies to tool calls that are not in a file-writing mode. |
+| File-writing tool output | 8,192 tokens | Used when `write_file` or `write_files` is available, so complete file contents are less likely to be truncated. |
+| Image tool-call output | 1,024 tokens | Applies to image-based tool calls unless a file-writing tool is available; limits thinking and coordinate/action output. |
+| Text request context | 16,384 tokens | Used for text-only tool requests, including file-writing modes. |
+| Image request context | 4,096 tokens by default | Selectable values are 2,048, 4,096, 8,192, 16,384, or 32,768. The saved choice overrides the default; `GREENMAN_IMAGE_CONTEXT_TOKENS` supplies a default when no valid choice is saved. |
+| Automatic text continuations | 2 | A length-limited plain-text answer may be continued at most twice. |
+| Desktop tool rounds | 14 per request | Green Man stops rather than continuing an unbounded Desktop control sequence. One tool is executed from each model response. |
+| Coding project tool rounds | 40 per request | Coding tasks receive more rounds for discovery, edits, repeated verification, and a final summary. Approved file changes remain in place if the limit is reached. |
+| Ollama capability request | 15-second timeout | Used when checking model metadata and capabilities. |
+| Normal Ollama request | 180-second timeout | Used for standard chat requests. |
+| Ollama request with images | 360-second timeout | Gives vision requests and their tool calls more time. |
+| Shell commands | 30-second timeout; 12,000 displayed characters | Longer command output is truncated in the result. The command is not a sandbox. |
+| Key holds | 0.02-2 seconds | Used by the Desktop control `press_key` tool. |
+| Wait actions | 1-30 seconds | Desktop `wait` durations are clamped to this range. |
+| Pong study key holds | 0.02-0.5 seconds | Separately enforced by the Pong study loop. |
+| Persistent memory store | 2,000 items | Old action episodes are evicted first; durable facts are retained preferentially. |
+| Memory injected into a request | 40 items and 6,000 characters | Only relevant selected memories are included in the system context. |
+| `/memories` display | Most recent 50 items | The command reports the total stored count even when some entries are not displayed. |
+
+[Back to TOC](#table-of-contents)
+
 ## <span style="color: #2f6b3f;">Project Layout</span>
 
-| File | Purpose |
+| Path | Purpose |
 |------|---------|
-| `app.py` | Application composition, main window, turn coordination, and approvals |
-| `assistant_policy.py` | System prompts, tool schemas, mode policy, and message compaction |
-| `ollama_client.py` | Local Ollama URL validation, model discovery, loading, and errors |
-| `preferences.py` | User preferences, workspace/model restoration, and voice settings |
-| `request_policy.py` | Tool-call detection, request classification, and step tracking |
-| `system_utils.py` | System metrics, image preparation, and screenshot coordinates |
-| `workspace.py` | Workspace path containment and validation |
-| `dataset_recorder.py` | Thread-safe JSONL and screenshot recorder for approved actions |
-| `export_dataset.py` | CLI tool for dataset stats, fine-tuning export, and Ollama evaluation |
-| `chess_game.py` | Standalone Chess game launched from the Play game menu (needs `chess`) |
-| `pong.py` | Standalone Pong game launched from the Play game menu (needs `pygame`) |
-| `face.py` | `GreenManFace`: the animated face (eyes, mouth, eyebrows) |
-| `speech.py` | `SpeechPlayer`: Piper and system speech, and lip-sync loudness analysis |
-| `desktop_applications.py` | Installed application discovery and launching |
-| `wayland_portal.py` | Wayland screenshot and input through the XDG portal |
-| `gnome_shell_windows.py` | GNOME Shell window activation and closing |
-| `window_accessibility.py` | Window listing and closing through AT-SPI |
-| `test_*.py` | Unit and integration tests |
+| `app.py` | Application composition, Tkinter UI, model conversations, tool execution, approvals, and turn coordination |
+| `assistant_policy.py` | System prompts, tool schemas, assistant modes, model limits, and message compaction |
+| `config.py` | Shared response-length configuration |
+| `ollama_client.py` | Local Ollama URL validation, model discovery, loading, capability checks, and error reporting |
+| `preferences.py` | Persistent workspace, model, mode, voice, animation, and recording preferences |
+| `request_policy.py` | Tool-call detection, request classification, desktop-step tracking, and required-tool checks |
+| `workspace.py` | Workspace selection, path containment, and safe path resolution |
+| `system_utils.py` | CPU/GPU status, timing/history formatting, screenshots, image preparation, and coordinate scaling |
+| `memory.py` | Thread-safe persistent facts, relevance selection, deletion, and reusable action-outcome lessons |
+| `dataset_recorder.py` | Thread-safe JSONL and screenshot recording for approved actions |
+| `export_dataset.py` | Dataset statistics, fine-tuning export, and Ollama evaluation CLI |
+| `document_reader.py` | PDF, EPUB, DOCX, TXT, Markdown, HTML, and ODT extraction with reading-session chunking |
+| `document_reader_ui.py` | Collapsible document-reader controls, local folder/collapse preferences, file selection, progress, and synchronized read-aloud behavior |
+| `markdown_text_widget.py` | Markdown rendering in the Tkinter transcript and speech-safe Markdown stripping |
+| `face.py` | Animated eyes, mouth, eyebrows, expressions, loading cues, and audio-driven lip sync |
+| `speech.py` | Piper and system-speech playback, pause/resume, volume controls, and loudness envelopes |
+| `speech_dispatcher_helper.py` | Speech Dispatcher compatibility helper process |
+| `desktop_applications.py` | Installed desktop-application discovery, matching, and launching |
+| `wayland_portal.py` | Wayland screenshot, pointer, keyboard, and restore-token access through XDG portals |
+| `gnome_shell_windows.py` | Optional GNOME Shell extension client for exact window listing, activation, focus checks, geometry, and closing |
+| `window_accessibility.py` | AT-SPI window discovery, fuzzy matching, focus, and close fallback |
+| `gnome_extension/` | Green Man GNOME Shell extension used by `gnome_shell_windows.py` |
+| `chess_game.py` | Standalone Chess game and AI-study target; requires optional `chess` |
+| `pong.py` | Standalone Pong game and AI-study target; requires `pygame` |
+| `tic_tac_toe.py` | In-app tic-tac-toe game |
+| `requirements.txt` | Python runtime and optional feature dependencies |
+| `assets/` | Application images, screenshots, icons, and architecture artwork |
+| `test_*.py` | Unit and integration coverage for the application and its supporting modules |
+| `DOCUMENT_READER*.md` | Document Reader usage, implementation, and quick-start documentation |
+| `pong.md` | Pong installation, controls, rules, and testing guide |
+| `IMPLEMENTATION_SUMMARY.md` | Development implementation notes |
+| `BUGFIXES.md` | Historical bug-fix notes |
+| `README.md` | Main user, setup, architecture, safety, and contributor documentation |
 
 The app prompts before desktop input, window activation/closing, app launches,
 file writes, and shell commands. You can choose to remember desktop-action

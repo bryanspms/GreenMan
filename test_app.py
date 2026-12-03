@@ -23,8 +23,11 @@ from app import (
     IMAGE_CONTEXT_TOKENS,
     IMAGE_RESPONSE_TOKENS,
     IMAGE_TOOL_CALL_RESPONSE_TOKENS,
+    FILE_TOOL_CALL_RESPONSE_TOKENS,
+    TEXT_CONTEXT_TOKENS,
     TEXT_RESPONSE_TOKENS,
     MAX_SCREENSHOT_DIMENSION,
+    MAX_CODING_TOOL_ROUNDS,
     TOOL_CALL_RESPONSE_TOKENS,
     OLLAMA_REQUEST_TIMEOUT_SECONDS,
     OLLAMA_IMAGE_TOOL_TIMEOUT_SECONDS,
@@ -142,6 +145,109 @@ class EyeLegendIntegrationTests(unittest.TestCase):
                         widget.event_generate("<Control-Shift-KeyPress-A>")
                         preview.assert_called_once_with()
             self.assertEqual(agent.prompt.get("1.0", "end-1c"), "")
+
+    def test_bee_visitor_plays_buzz_asset(self) -> None:
+        try:
+            root = TkinterDnD.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"No display available: {error}")
+        self.addCleanup(root.destroy)
+        self.addCleanup(self._cancel_pending_callbacks, root)
+        with TemporaryDirectory() as folder, patch(
+            "app.preferences_path", return_value=Path(folder) / "preferences.json"
+        ), patch("app.piper_voice_directory", return_value=Path(folder)), patch.object(
+            DesktopAgent, "_refresh_ollama_models"
+        ), patch.object(DesktopAgent, "_begin_model_load"):
+            agent = DesktopAgent(root)
+            self.addCleanup(
+                lambda: root.after_cancel(agent.face._eye_after)
+                if agent.face._eye_after is not None else None
+            )
+            root.after_cancel(agent.face._visitor_after)
+            agent.face._visitor_after = None
+            agent.face._visitor_choices = ["bee"]
+            with patch.object(agent.visitor_sound, "play") as play:
+                agent.face.show_next_visitor()
+            play.assert_called_once_with(
+                Path(__file__).parent / "assets" / "bee-buzz.wav"
+            )
+
+    def test_moth_and_butterfly_play_flutter_asset(self) -> None:
+        try:
+            root = TkinterDnD.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"No display available: {error}")
+        self.addCleanup(root.destroy)
+        self.addCleanup(self._cancel_pending_callbacks, root)
+        with TemporaryDirectory() as folder, patch(
+            "app.preferences_path", return_value=Path(folder) / "preferences.json"
+        ), patch("app.piper_voice_directory", return_value=Path(folder)), patch.object(
+            DesktopAgent, "_refresh_ollama_models"
+        ), patch.object(DesktopAgent, "_begin_model_load"):
+            agent = DesktopAgent(root)
+            self.addCleanup(
+                lambda: root.after_cancel(agent.face._eye_after)
+                if agent.face._eye_after is not None else None
+            )
+            for visitor in ("moth", "butterfly"):
+                with self.subTest(visitor=visitor), patch.object(
+                    agent.visitor_sound, "play"
+                ) as play:
+                    agent.face._visitor_choices = [visitor]
+                    agent.face.show_next_visitor()
+                    play.assert_called_once_with(
+                        Path(__file__).parent / "assets" / "flutter.wav"
+                    )
+                    agent.face.set_animations(False)
+                    agent.face.set_animations(True)
+
+    def test_ants_play_drumbeat_asset(self) -> None:
+        try:
+            root = TkinterDnD.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"No display available: {error}")
+        self.addCleanup(root.destroy)
+        self.addCleanup(self._cancel_pending_callbacks, root)
+        with TemporaryDirectory() as folder, patch(
+            "app.preferences_path", return_value=Path(folder) / "preferences.json"
+        ), patch("app.piper_voice_directory", return_value=Path(folder)), patch.object(
+            DesktopAgent, "_refresh_ollama_models"
+        ), patch.object(DesktopAgent, "_begin_model_load"):
+            agent = DesktopAgent(root)
+            self.addCleanup(
+                lambda: root.after_cancel(agent.face._eye_after)
+                if agent.face._eye_after is not None else None
+            )
+            agent.face._visitor_choices = ["ants"]
+            with patch.object(agent.visitor_sound, "play") as play:
+                agent.face.show_next_visitor()
+            play.assert_called_once_with(
+                Path(__file__).parent / "assets" / "ants-drum.wav"
+            )
+
+    def test_fly_visitor_plays_buzz_asset(self) -> None:
+        try:
+            root = TkinterDnD.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"No display available: {error}")
+        self.addCleanup(root.destroy)
+        self.addCleanup(self._cancel_pending_callbacks, root)
+        with TemporaryDirectory() as folder, patch(
+            "app.preferences_path", return_value=Path(folder) / "preferences.json"
+        ), patch("app.piper_voice_directory", return_value=Path(folder)), patch.object(
+            DesktopAgent, "_refresh_ollama_models"
+        ), patch.object(DesktopAgent, "_begin_model_load"):
+            agent = DesktopAgent(root)
+            self.addCleanup(
+                lambda: root.after_cancel(agent.face._eye_after)
+                if agent.face._eye_after is not None else None
+            )
+            agent.face._visitor_choices = ["fly"]
+            with patch.object(agent.visitor_sound, "play") as play:
+                agent.face.show_next_visitor()
+            play.assert_called_once_with(
+                Path(__file__).parent / "assets" / "fly-buzz.wav"
+            )
 
     def test_eye_guide_link_appears_below_title_and_opens_popup(self) -> None:
         try:
@@ -372,12 +478,15 @@ class SpeechControlTests(unittest.TestCase):
         self.agent.root = Mock()
         self.agent.face = Mock()
         self.agent.speech = Mock()
+        self.agent.visitor_sound = Mock()
         self.agent.stop_speech_button = Mock()
         self.agent.pause_speech_button = Mock()
         self.agent._speech_paused = False
         self.agent._speech_pause_pending = False
         self.agent._model_load_control_states = []
         self.agent._speech_events = queue.SimpleQueue()
+        self.agent._sound_effect_errors = queue.SimpleQueue()
+        self.agent.status = Mock()
         self.agent._speech_event = None
         self.agent._speech_events_after = None
         self.agent.system_status_after = None
@@ -456,9 +565,27 @@ class SpeechControlTests(unittest.TestCase):
         )
         self.assertFalse(self.agent._speech_pause_pending)
 
+    def test_sound_effect_error_is_reported_on_ui_thread(self) -> None:
+        self.agent._sound_effect_errors.put("audio device unavailable")
+        self.agent._poll_speech_events()
+        self.agent.status.set.assert_called_once_with(
+            "Visitor audio: audio device unavailable"
+        )
+
+    def test_bird_tweet_selects_from_five_audio_files(self) -> None:
+        with patch("app.random.choice", side_effect=lambda choices: choices[-1]) as choose:
+            self.agent._play_bird_tweet()
+        choices = choose.call_args.args[0]
+        self.assertEqual(
+            [path.name for path in choices],
+            [f"bird-tweet-{number}.wav" for number in range(1, 6)],
+        )
+        self.agent.visitor_sound.play.assert_called_once_with(choices[-1])
+
     def test_close_stops_speech_before_destroying_window(self) -> None:
         calls = Mock()
         calls.attach_mock(self.agent.speech, "speech")
+        calls.attach_mock(self.agent.visitor_sound, "visitor_sound")
         calls.attach_mock(self.agent.root, "root")
         self.agent._speech_events_after = "timer"
         self.agent.system_status_after = "status-timer"
@@ -467,6 +594,7 @@ class SpeechControlTests(unittest.TestCase):
             calls.mock_calls,
             [
                 unittest.mock.call.speech.stop(),
+                unittest.mock.call.visitor_sound.stop(),
                 unittest.mock.call.root.after_cancel("status-timer"),
                 unittest.mock.call.root.after_cancel("timer"),
                 unittest.mock.call.root.destroy(),
@@ -624,6 +752,48 @@ class VoiceDirectoryUITests(unittest.TestCase):
 
 
 class ModelLoadingUITests(unittest.TestCase):
+    def test_mode_dropdown_defaults_saves_and_restores_selection(self) -> None:
+        try:
+            root = TkinterDnD.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"No display available: {error}")
+        roots = [root]
+
+        def cleanup() -> None:
+            for window in roots:
+                for callback in window.tk.splitlist(window.tk.call("after", "info")):
+                    window.after_cancel(callback)
+                window.destroy()
+
+        self.addCleanup(cleanup)
+        with TemporaryDirectory() as folder, patch(
+            "app.preferences_path", return_value=Path(folder) / "preferences.json"
+        ), patch("app.piper_voice_directory", return_value=Path(folder)), patch.object(
+            DesktopAgent, "_refresh_ollama_models"
+        ), patch.object(DesktopAgent, "_begin_model_load"):
+            agent = DesktopAgent(root)
+            root.update()
+            self.assertEqual(agent.mode_selector.get(), "Questions only")
+            self.assertEqual(tuple(agent.mode_selector.cget("values")), tuple(TOOL_MODES))
+            self.assertEqual(str(agent.mode_selector.cget("state")), "readonly")
+            for index, mode in enumerate(TOOL_MODES):
+                with self.subTest(mode=mode):
+                    agent.mode_selector.current(index)
+                    agent.mode_selector.event_generate("<<ComboboxSelected>>")
+                    self.assertEqual(
+                        json.loads(agent.preferences_file.read_text())["assistant_mode"],
+                        mode,
+                    )
+
+            for callback in root.tk.splitlist(root.tk.call("after", "info")):
+                root.after_cancel(callback)
+            root.destroy()
+            roots.remove(root)
+            second_root = TkinterDnD.Tk()
+            roots.append(second_root)
+            restored = DesktopAgent(second_root)
+            self.assertEqual(restored.mode_selector.get(), "Coding project")
+
     def test_image_context_restores_on_startup_when_ollama_is_offline(self) -> None:
         try:
             root = TkinterDnD.Tk()
@@ -666,13 +836,19 @@ class ModelLoadingUITests(unittest.TestCase):
             "app.preferences_path", return_value=Path(folder) / "preferences.json"
         ), patch("app.piper_voice_directory", return_value=Path(folder)), patch(
             "app.list_ollama_models", return_value=["custom:latest", "llama3.1:8b"]
+        ), patch(
+            "app.ollama_model_capabilities",
+            side_effect=lambda _url, model: (
+                frozenset({"vision", "tools", "completion"})
+                if model == "custom:latest" else frozenset({"completion", "tools"})
+            ),
         ), patch.object(DesktopAgent, "_begin_model_load") as load:
             agent = DesktopAgent(root)
             root.after(400, root.quit)
             root.mainloop()
             self.assertEqual(
                 tuple(agent.model_selector.cget("values")),
-                ("custom:latest", "llama3.1:8b"),
+                ("custom:latest (vision, tools)", "llama3.1:8b (tools)"),
             )
             agent._finish_ollama_model_list(
                 agent.url_entry.get(), agent.model_list_request_id, [], None
@@ -683,7 +859,11 @@ class ModelLoadingUITests(unittest.TestCase):
                 agent.url_entry.get(), agent.model_list_request_id,
                 ["custom:latest", "llama3.1:8b"], None,
             )
-            agent.model_choice.set("custom:latest")
+            agent._finish_model_list_capabilities(
+                agent.url_entry.get(), agent.model_list_request_id,
+                "custom:latest", frozenset({"vision", "tools", "completion"}), None,
+            )
+            agent.model_choice.set("custom:latest (vision, tools)")
             agent._on_model_selected()
             load.assert_called_with("custom:latest")
 
@@ -724,7 +904,7 @@ class ModelLoadingUITests(unittest.TestCase):
                 agent.clear_attachment_button, agent.voice_selector,
                 agent.microphone_button, agent.new_chat_button,
                 agent.save_transcript_button, agent.model_selector, agent.send_button,
-                *agent.mode_buttons,
+                agent.mode_selector,
             ]
             for error in (None, "model load failed"):
                 with self.subTest(error=error):
@@ -743,6 +923,7 @@ class ModelLoadingUITests(unittest.TestCase):
                         self.assertEqual(str(control.cget("state")), "normal")
                     self.assertEqual(str(agent.voice_selector.cget("state")), "readonly")
                     self.assertEqual(str(agent.model_selector.cget("state")), "readonly")
+                    self.assertEqual(str(agent.mode_selector.cget("state")), "readonly")
                     self.assertEqual(
                         str(agent.clear_attachment_button.cget("state")), "disabled"
                     )
@@ -1703,21 +1884,25 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.model_selector = Mock()
         agent.status = Mock()
         agent.model_list_url = None
+        agent.model_choice = Mock(get=Mock(return_value="llama3.1:8b"))
+        agent._model_labels = {}
+        agent._model_names_by_label = {}
+        agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
 
         with patch("app.list_ollama_models", side_effect=[
             RuntimeError("connection refused"), ["qwen3-vl:4b", "qwen3-vl:8b"]
-        ]):
+        ]), patch(
+            "app.ollama_model_capabilities", return_value=frozenset({"vision", "tools"})
+        ):
             for request_id in (1, 2):
                 agent.model_list_request_id = request_id
                 agent._list_ollama_models_in_background("http://localhost:11434", request_id)
-                _, callback, *args = agent.root.after.call_args.args
-                callback(*args)
 
         agent.status.set.assert_called_once_with(
             "Could not refresh the Ollama model list: connection refused"
         )
-        agent.model_selector.config.assert_called_once_with(
-            values=["qwen3-vl:4b", "qwen3-vl:8b"]
+        agent.model_selector.config.assert_called_with(
+            values=("qwen3-vl:4b (vision, tools)", "qwen3-vl:8b (vision, tools)")
         )
 
     def test_model_list_ignores_stale_results_and_reports_errors(self) -> None:
@@ -1728,6 +1913,9 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.model_selector = Mock()
         agent.status = Mock()
         agent.model_list_url = None
+        agent.model_choice = Mock(get=Mock(return_value="custom:latest"))
+        agent._model_labels = {}
+        agent._model_names_by_label = {}
 
         agent._finish_ollama_model_list(
             "http://localhost:11434", 1, ["stale"], None
@@ -1739,12 +1927,40 @@ class ToolCallResponseTests(unittest.TestCase):
         agent._finish_ollama_model_list(
             "http://localhost:11434", 2, ["custom:latest"], None
         )
-        agent.model_selector.config.assert_called_once_with(values=["custom:latest"])
+        agent.model_selector.config.assert_called_once_with(values=("custom:latest",))
         agent._finish_ollama_model_list(
             "http://localhost:11434", 2, None, "connection refused"
         )
         agent.status.set.assert_called_once_with(
             "Could not refresh the Ollama model list: connection refused"
+        )
+
+    def test_model_capability_labels_handle_stale_results_and_errors(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.model_list_request_id = 2
+        agent.url_entry = Mock(get=Mock(return_value="http://localhost:11434"))
+        agent.model_selector = Mock()
+        agent.model_choice = Mock(get=Mock(return_value="example"))
+        agent.status = Mock()
+        agent._model_labels = {"example": "example"}
+        agent._model_names_by_label = {"example": "example"}
+
+        agent._finish_model_list_capabilities(
+            "http://localhost:11434", 1, "example", frozenset({"vision"}), None
+        )
+        agent._finish_model_list_capabilities(
+            "http://localhost:11435", 2, "example", frozenset({"vision"}), None
+        )
+        agent.model_selector.config.assert_not_called()
+        agent._finish_model_list_capabilities(
+            "http://localhost:11434", 2, "example", None, "metadata unavailable"
+        )
+        agent.model_selector.config.assert_called_once_with(
+            values=("example (capabilities unavailable)",)
+        )
+        agent.model_choice.set.assert_called_once_with("example (capabilities unavailable)")
+        agent.status.set.assert_called_once_with(
+            "Could not check capabilities for example: metadata unavailable"
         )
 
     def test_image_tool_response_budget_allows_longer_tool_calls(self) -> None:
@@ -2110,7 +2326,40 @@ class ToolCallResponseTests(unittest.TestCase):
         self.assertFalse(payload["think"])
         self.assertEqual(
             payload["options"],
-            {"num_predict": TOOL_CALL_RESPONSE_TOKENS, "temperature": 0.2},
+            {
+                "num_ctx": TEXT_CONTEXT_TOKENS,
+                "num_predict": TOOL_CALL_RESPONSE_TOKENS,
+                "temperature": 0.2,
+            },
+        )
+
+    def test_file_write_tool_request_uses_larger_output_budget(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "Use one tool call per response."},
+            {"role": "user", "content": "Fix the C# files."},
+        ]
+        agent.active_response_lock = Lock()
+        agent.active_response = None
+
+        with patch("app.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = (
+                b'{"message":{"role":"assistant","content":"Done."}}'
+            )
+            agent._chat(
+                "http://localhost:11434/api/chat",
+                "qwen3-vl:8b",
+                tools=tools_for_mode("Coding project"),
+            )
+
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(
+            payload["options"],
+            {
+                "num_ctx": TEXT_CONTEXT_TOKENS,
+                "num_predict": FILE_TOOL_CALL_RESPONSE_TOKENS,
+                "temperature": 0.2,
+            },
         )
 
     def test_qwen_image_tool_request_uses_bounded_generation_options(self) -> None:
@@ -3859,6 +4108,156 @@ class ToolCallResponseTests(unittest.TestCase):
             self.assertIsNone(images)
             self.assertTrue((agent.workspace / "new.py").is_dir())
 
+    def test_workspace_empty_write_batch_is_blocked_for_correction(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent._request_approval = Mock()
+
+            result, images = agent._execute_tool("write_files", {"files": []})
+
+            self.assertIn("Action blocked:", result)
+            self.assertIn("non-empty 'files' list", result)
+            self.assertIn("No files changed", result)
+            self.assertIsNone(images)
+            agent._request_approval.assert_not_called()
+
+    def test_workspace_turn_corrects_empty_write_batch(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {
+                    "role": "user",
+                    "content": "Fix Assets/TowerSpawner.cs.",
+                },
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = (
+                lambda _delay, callback, *args: callback(*args)
+            )
+            agent.cancel_event = Event()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._track_step = Mock()
+            completed = []
+            agent._finish = lambda answer, error, *_args: completed.append(
+                (answer, error)
+            )
+            agent._chat = Mock(
+                side_effect=[
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "write_files",
+                                        "arguments": {"files": []},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": {
+                                            "path": "Assets/TowerSpawner.cs",
+                                            "content": "public class TowerSpawner {}",
+                                        },
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Updated TowerSpawner.cs.",
+                        }
+                    },
+                ]
+            )
+
+            agent._run_turn(
+                "http://localhost:11434", "llama3.1:8b", "Coding project"
+            )
+
+            tool_messages = [
+                message
+                for message in agent.messages
+                if message.get("role") == "tool"
+            ]
+            self.assertIn("non-empty 'files' list", tool_messages[0]["content"])
+            self.assertEqual(
+                (agent.workspace / "Assets" / "TowerSpawner.cs").read_text(
+                    encoding="utf-8"
+                ),
+                "public class TowerSpawner {}",
+            )
+            self.assertEqual(completed, [("Updated TowerSpawner.cs.", None)])
+
+    def test_coding_turn_can_finish_after_more_than_desktop_round_limit(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "Fix the C# files in this project."},
+        ]
+        agent.root = Mock()
+        agent.root.after.side_effect = (
+            lambda _delay, callback, *args: callback(*args)
+        )
+        agent.cancel_event = Event()
+        agent._track_step = Mock()
+        agent._execute_tool = Mock(return_value=("Command completed.", None))
+        completed = []
+        agent._finish = lambda answer, error, *_args: completed.append((answer, error))
+
+        tool_responses = [
+            {
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "list_files",
+                                "arguments": {"path": "."},
+                            }
+                        }
+                    ],
+                }
+            }
+            for _ in range(14)
+        ]
+        agent._chat = Mock(
+            side_effect=[
+                *tool_responses,
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "The C# files were fixed and verified.",
+                    }
+                },
+            ]
+        )
+
+        agent._run_turn(
+            "http://localhost:11434", "llama3.1:8b", "Coding project"
+        )
+
+        self.assertGreater(MAX_CODING_TOOL_ROUNDS, 14)
+        self.assertEqual(agent._chat.call_count, 15)
+        self.assertEqual(
+            completed,
+            [("The C# files were fixed and verified.", None)],
+        )
+
     def test_workspace_turn_stops_repeated_directory_read(self) -> None:
         with TemporaryDirectory() as folder:
             agent = DesktopAgent.__new__(DesktopAgent)
@@ -4182,7 +4581,6 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.send_button = Mock()
         agent.new_chat_button = Mock()
         agent.save_transcript_button = Mock()
-        agent.mode_buttons = []
         agent.prompt = Mock()
         agent.url_entry = Mock()
         agent.workspace_button = Mock()
@@ -4243,7 +4641,7 @@ class DesktopSafetyTests(unittest.TestCase):
                 agent.new_chat_button = Mock()
                 agent.save_transcript_button = Mock()
                 agent._update_send_button = Mock()
-                agent._update_mode_buttons = Mock()
+                agent._update_mode_selector = Mock()
                 with patch("app.read_system_status", return_value=(55, 60)), patch(
                     "app.read_cpu_counters", return_value=(1200, 900)
                 ), patch("app.time.monotonic", return_value=15.0):
@@ -4344,7 +4742,6 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.workspace_button = Mock()
         agent.voice_directory_button = Mock()
         agent.working_indicator = Mock()
-        agent.mode_buttons = []
         agent.status = Mock()
         agent.attachment_status = Mock()
         agent.url_entry = Mock()
@@ -4573,7 +4970,6 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.send_button = Mock()
         agent.status = Mock()
         agent.workspace = Path(".")
-        agent.mode_buttons = []
         agent.messages = [{"role": "user", "content": "old conversation"}]
         agent.system_prompt = "Custom system prompt."
         agent.screen_observed = True
@@ -4625,20 +5021,50 @@ class DesktopSafetyTests(unittest.TestCase):
         agent = DesktopAgent.__new__(DesktopAgent)
         agent.busy = False
         agent.model_capabilities = frozenset({"completion", "tools"})
-        agent.mode_buttons = [Mock() for _ in TOOL_MODES]
+        agent.mode_selector = Mock()
         agent.tool_mode = Mock()
         agent.tool_mode.get.return_value = "Screenshot"
         agent._save_preferences = Mock()
 
-        agent._update_mode_buttons()
+        agent._update_mode_selector()
 
-        states = [
-            button.config.call_args.kwargs["state"]
-            for button in agent.mode_buttons
-        ]
-        self.assertEqual(states, ["normal", "disabled", "disabled", "normal", "normal"])
+        agent.mode_selector.config.assert_called_once_with(
+            values=tuple(
+                mode for mode in TOOL_MODES
+                if mode not in {"Screenshot", "Desktop control"}
+            ),
+            state="readonly",
+        )
         agent.tool_mode.set.assert_called_once_with("Questions only")
         agent._save_preferences.assert_called_once_with()
+
+    def test_mode_dropdown_filters_visual_modes_during_capability_check(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.busy = False
+        agent.model_capabilities = None
+        agent.capability_check_pending = True
+        agent.mode_selector = Mock()
+        agent.tool_mode = Mock(get=Mock(return_value="Screenshot"))
+        agent._save_preferences = Mock()
+
+        agent._update_mode_selector()
+
+        agent.mode_selector.config.assert_called_with(
+            values=tuple(
+                mode for mode in TOOL_MODES
+                if mode not in {"Screenshot", "Desktop control"}
+            ),
+            state="readonly",
+        )
+        agent.tool_mode.set.assert_not_called()
+        agent._save_preferences.assert_not_called()
+
+        agent.capability_check_pending = False
+        agent.busy = True
+        agent._update_mode_selector()
+        agent.mode_selector.config.assert_called_with(
+            values=tuple(TOOL_MODES), state="disabled"
+        )
 
     def test_send_does_not_submit_without_valid_workspace(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)

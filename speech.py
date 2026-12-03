@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import math
 import re
@@ -76,6 +77,99 @@ def compute_speech_envelope(
         return [0.0] * len(levels), window_seconds
     reference = peak * 0.6
     return [min(1.0, level / reference) for level in levels], window_seconds
+
+
+class SoundEffectPlayer:
+    """Play a short WAV independently of speech, with cancellation."""
+
+    def __init__(self, on_error: Callable[[str], None]) -> None:
+        self._on_error = on_error
+        self._lock = Lock()
+        self._cancel_event: Event | None = None
+        self._process: subprocess.Popen | None = None
+
+    def play(self, path: Path) -> None:
+        self.stop()
+        cancel_event = Event()
+        with self._lock:
+            self._cancel_event = cancel_event
+        try:
+            threading.Thread(
+                target=self._play, args=(path, cancel_event), daemon=True
+            ).start()
+        except RuntimeError as error:
+            with self._lock:
+                if self._cancel_event is cancel_event:
+                    self._cancel_event = None
+            self._on_error(f"Could not start sound playback: {error}")
+
+    def _play(self, path: Path, cancel_event: Event) -> None:
+        process: subprocess.Popen | None = None
+        try:
+            if not path.is_file():
+                raise FileNotFoundError(f"Sound file not found: {path}")
+            player = SpeechPlayer.audio_player()
+            if player is None:
+                raise RuntimeError("Install pw-play, paplay, aplay, or ffplay.")
+            executable, arguments = player
+            with wave.open(str(path), "rb") as source:
+                params = source.getparams()
+                if params.sampwidth != 2:
+                    raise ValueError("Sound effects must be 16-bit PCM WAV files.")
+                frames = source.readframes(params.nframes)
+                if len(frames) != params.nframes * params.nchannels * params.sampwidth:
+                    raise ValueError("Sound effect WAV file is truncated.")
+            samples = array("h")
+            samples.frombytes(frames)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            samples = array("h", (round(sample * 0.75) for sample in samples))
+            if sys.byteorder == "big":
+                samples.byteswap()
+            data = io.BytesIO()
+            with wave.open(data, "wb") as target:
+                target.setparams(params)
+                target.writeframes(samples.tobytes())
+            command = [executable, *arguments]
+            if Path(executable).name != "paplay":
+                command.append("-")
+            with self._lock:
+                if cancel_event.is_set():
+                    return
+                process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                self._process = process
+            _, stderr = process.communicate(input=data.getvalue())
+            if process.returncode and not cancel_event.is_set():
+                detail = stderr.decode("utf-8", errors="replace").strip()
+                message = f"Audio player exited with status {process.returncode}."
+                self._on_error(f"{message} {detail}" if detail else message)
+        except (OSError, RuntimeError, ValueError, EOFError, wave.Error) as error:
+            if not cancel_event.is_set():
+                self._on_error(f"Could not play sound: {error}")
+        finally:
+            with self._lock:
+                if self._process is process:
+                    self._process = None
+                if self._cancel_event is cancel_event:
+                    self._cancel_event = None
+
+    def stop(self) -> None:
+        error: OSError | None = None
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            if self._process is not None and self._process.poll() is None:
+                try:
+                    self._process.terminate()
+                except ProcessLookupError:
+                    pass
+                except OSError as exception:
+                    error = exception
+        if error is not None:
+            self._on_error(f"Could not stop sound playback: {error}")
 
 
 class SpeechPlayer:
