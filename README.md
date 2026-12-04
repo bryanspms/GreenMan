@@ -761,7 +761,8 @@ The visitors appear in a random order, with each appearing once before the order
 is shuffled again.
 The same visitor can appear twice in a row across two shuffled groups.
 The bird flaps its wings and can be blue, red, yellow, black, or brown. The owl is brown and more than twice the
-birds' size, and flaps slowly. A new
+birds' size, with ear tufts, a pale facial disc, big yellow eyes, and broad feathered
+wings that flap slowly. A new
 visitor arrives after a random delay of one to five minutes, starting after the
 previous visit finishes. The bee, fly, moth, and butterfly occasionally perform a
 loop-de-loop; the birds and owl do not. The woodpecker lands on the tree, pecks for
