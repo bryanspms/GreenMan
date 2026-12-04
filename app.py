@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from memory import DEFAULT_MEMORY_CATEGORY
+from memory import MemoryEmbeddingError
 from memory import PersistentMemory
 
 import base64
@@ -9,6 +10,7 @@ import io
 import json
 import math
 import os
+import signal
 import queue
 import random
 import re
@@ -24,6 +26,8 @@ from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 from urllib.error import HTTPError, URLError
+import http.client
+import urllib.request
 from urllib.request import Request, urlopen
 
 from face import EyeLegend, GreenManFace
@@ -38,10 +42,15 @@ from tic_tac_toe import TicTacToeDialog
 from dataset_recorder import DatasetRecorder
 from workspace import (
     WorkspacePathError,
+    has_escaped_line_breaks,
+    python_syntax_report,
+    workspace_test_command,
     is_valid_workspace,
     resolve_workspace_path,
 )
 from ollama_client import (
+    OllamaEmbeddingError,
+    embed_ollama_texts,
     load_ollama_model as _load_ollama_model,
     list_ollama_models as _list_ollama_models,
     local_ollama_url,
@@ -87,10 +96,13 @@ from request_policy import (
     is_desktop_action_request,
     is_text_tool_call,
     missing_desktop_steps,
+    recover_read_only_text_tool_calls,
+    recover_workspace_text_tool_call,
     required_workspace_tools,
     split_request_steps,
 )
 from assistant_policy import (
+    describe_tool_action,
     APPROVAL_REQUIRED,
     CODING_PROJECT_INSTRUCTIONS,
     DEFAULT_MODEL,
@@ -98,6 +110,7 @@ from assistant_policy import (
     DESKTOP_CONTROL_INSTRUCTIONS,
     DESKTOP_COORDINATE_ACTIONS,
     DOUBLE_ENTER_INTERVAL,
+    FILE_TOOL_CALL_RESPONSE_TOKENS,
     GREENMAN_IMAGE_CONTEXT_ENV_VAR,
     IMAGE_CONTEXT_OPTIONS,
     IMAGE_CONTEXT_TOKENS,
@@ -105,12 +118,14 @@ from assistant_policy import (
     IMAGE_RESPONSE_TOKENS,
     IMAGE_TOOL_CALL_RESPONSE_TOKENS,
     MAX_FILE_BYTES,
+    MAX_CODING_TOOL_ROUNDS,
     MAX_IMAGE_BYTES,
     MAX_RESPONSE_CONTINUATIONS,
     MAX_SCREENSHOT_DIMENSION,
     MAX_TOOL_ROUNDS,
     MEMORY_INSTRUCTIONS,
     OLLAMA_CAPABILITY_TIMEOUT_SECONDS,
+    OLLAMA_FILE_TOOL_TIMEOUT_SECONDS,
     OLLAMA_IMAGE_TOOL_TIMEOUT_SECONDS,
     OLLAMA_REQUEST_TIMEOUT_SECONDS,
     QWEN_VL_MODELS,
@@ -210,6 +225,55 @@ def read_system_status(
         sys_root, which=shutil.which, run=subprocess.run
     )
 
+
+_ACTIVE_SOCKETS: dict[int, socket.socket] = {}
+_ACTIVE_SOCKETS_LOCK = threading.Lock()
+
+
+def _remember_socket(connection: http.client.HTTPConnection) -> None:
+    with _ACTIVE_SOCKETS_LOCK:
+        _ACTIVE_SOCKETS[threading.get_ident()] = connection.sock
+
+
+class _TrackedHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _remember_socket(self)
+
+
+class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _remember_socket(self)
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_TrackedHTTPConnection, req)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TrackedHTTPSConnection, req, context=self._context)
+
+
+# Lets Stop close a request that is still waiting for Ollama's response headers.
+urllib.request.install_opener(
+    urllib.request.build_opener(_TrackedHTTPHandler, _TrackedHTTPSHandler)
+)
+
+
+def abort_active_request(thread_ident: int | None) -> None:
+    with _ACTIVE_SOCKETS_LOCK:
+        active = _ACTIVE_SOCKETS.pop(thread_ident, None) if thread_ident else None
+    if active is not None:
+        try:
+            active.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+COMMAND_TIMEOUT_SECONDS = 30
+MAX_TEST_FIX_ATTEMPTS = 2
 
 class QueryCancelled(RuntimeError):
     pass
@@ -614,6 +678,54 @@ class DesktopAgent:
             thickness=18,
         )
 
+    def _install_clipboard_support(self, widget: tk.Text, *, editable: bool) -> None:
+        """Add a right-click menu plus Ctrl+C / Ctrl+A (and Ctrl+X / Ctrl+V when editable)."""
+        menu = tk.Menu(widget, tearoff=False)
+
+        def has_selection() -> bool:
+            return bool(widget.tag_ranges("sel"))
+
+        def copy(_event: tk.Event | None = None) -> str:
+            if has_selection():
+                widget.event_generate("<<Copy>>")
+            return "break"
+
+        def select_all(_event: tk.Event | None = None) -> str:
+            widget.tag_add("sel", "1.0", "end-1c")
+            return "break"
+
+        def show_menu(event: tk.Event) -> str:
+            widget.focus_set()
+            selected = has_selection()
+            menu.entryconfigure("Copy", state=tk.NORMAL if selected else tk.DISABLED)
+            if editable:
+                try:
+                    has_clipboard = bool(widget.clipboard_get())
+                except tk.TclError:
+                    has_clipboard = False
+                menu.entryconfigure("Cut", state=tk.NORMAL if selected else tk.DISABLED)
+                menu.entryconfigure(
+                    "Paste", state=tk.NORMAL if has_clipboard else tk.DISABLED
+                )
+            menu.tk_popup(event.x_root, event.y_root)
+            menu.grab_release()
+            return "break"
+
+        if editable:
+            menu.add_command(label="Cut", command=lambda: widget.event_generate("<<Cut>>"))
+        menu.add_command(label="Copy", command=copy)
+        if editable:
+            menu.add_command(label="Paste", command=lambda: widget.event_generate("<<Paste>>"))
+        menu.add_separator()
+        menu.add_command(label="Select all", command=select_all)
+
+        widget.bind("<Button-3>", show_menu, add="+")
+        widget.bind("<Control-a>", select_all, add="+")
+        if not editable:
+            widget.bind("<Button-1>", lambda _event: widget.focus_set(), add="+")
+            widget.bind("<Control-c>", copy, add="+")
+            widget.bind("<Control-C>", copy, add="+")
+
     def _show_save_button(self, _event: tk.Event | None = None) -> None:
         self.save_transcript_button.place(relx=1.0, x=-24, y=6, anchor=tk.NE)
         self.save_transcript_button.lift()
@@ -635,6 +747,10 @@ class DesktopAgent:
             on_woodpecker_stop=self.visitor_sound.stop,
             on_bird_tweet=self._play_bird_tweet,
             on_bird_stop=self.visitor_sound.stop,
+            on_owl_hoot=lambda: self.visitor_sound.play(
+                Path(__file__).parent / "assets" / "owl-hoot.wav"
+            ),
+            on_owl_stop=self.visitor_sound.stop,
             on_bee_buzz=lambda: self.visitor_sound.play(
                 Path(__file__).parent / "assets" / "bee-buzz.wav"
             ),
@@ -967,6 +1083,10 @@ class DesktopAgent:
             background=THEME_COLORS["green"],
             foreground=THEME_COLORS["input"],
         )
+        self.transcript.tag_configure(
+            "progress",
+            foreground=THEME_COLORS["muted_text"],
+        )
         self.step_spans: list[tuple[str, str]] = []
         self.step_texts: list[str] = []
         self.step_index = 0
@@ -1023,6 +1143,8 @@ class DesktopAgent:
         self.prompt.bind("<KeyPress>", self._on_prompt_other_key)
         self.prompt.bind("<KeyPress-Return>", self._on_prompt_enter)
         self.prompt.bind("<KeyPress-KP_Enter>", self._on_prompt_enter)
+        self._install_clipboard_support(self.prompt, editable=True)
+        self._install_clipboard_support(self.transcript, editable=False)
         self.send_button = tk.Button(
             prompt_row,
             text="Send",
@@ -1073,14 +1195,14 @@ class DesktopAgent:
         self.game_choice = tk.StringVar(value="None")
         self.game_selector = ttk.Combobox(
             game_row, textvariable=self.game_choice,
-            values=("None", "Tic-Tac-Toe", "Pong", "Chess"), state="readonly", width=12,
+            values=("None", "Tic-Tac-Toe", "Pong", "Chess"), state="readonly", width=11,
         )
         self.game_selector.pack(side=tk.LEFT)
         self.game_selector.bind("<<ComboboxSelected>>", self._on_game_selected)
         tk.Label(game_row, text="AI study").pack(side=tk.LEFT, padx=(6, 4))
         self.study_selector = ttk.Combobox(
             game_row, textvariable=self.study_choice,
-            values=("None", "Pong", "Chess"), state="readonly", width=8,
+            values=("None", "Pong", "Chess"), state="readonly", width=6,
         )
         self.study_selector.pack(side=tk.LEFT)
         status_text = tk.Frame(status_row)
@@ -1856,6 +1978,7 @@ class DesktopAgent:
         self.cancel_event.set()
         self._update_send_button()
         self.status.set("Stopping…")
+        abort_active_request(getattr(self, "_chat_thread_ident", None))
         with self.active_response_lock:
             response = self.active_response
         if response is not None:
@@ -2101,17 +2224,18 @@ class DesktopAgent:
         }:
             return
         arg_preview = ", ".join(
-            f"{k}={v!r}" for k, v in list(arguments.items())[:3] if k != "content"
+            f"{k}={v!r}" for k, v in list(arguments.items())[:3]
+            if k not in {"content", "files"}
         )
         if denied:
-            memory.record_episode(
+            success, message = memory.record_episode(
                 tool_name=name,
                 summary=f"User denied {name}({arg_preview}).",
                 outcome="denied",
                 lesson=f"Ask or confirm target details before running {name}({arg_preview}).",
             )
         elif result.startswith("Action blocked:"):
-            memory.record_episode(
+            success, message = memory.record_episode(
                 tool_name=name,
                 summary=f"{name}({arg_preview}) -> {result}",
                 outcome="blocked",
@@ -2119,18 +2243,22 @@ class DesktopAgent:
             )
         elif name == "run_command" and not result.startswith("Exit code: 0"):
             first_line = result.splitlines()[0] if result else "non-zero exit"
-            memory.record_episode(
+            success, message = memory.record_episode(
                 tool_name=name,
                 summary=f"{arg_preview} -> {first_line}",
                 outcome="error",
                 lesson=f"Command failed ({arg_preview}): {first_line}",
             )
         elif name in DESKTOP_ACTIONS | WORKSPACE_ACTIONS:
-            memory.record_episode(
+            success, message = memory.record_episode(
                 tool_name=name,
                 summary=f"{name}({arg_preview}) succeeded.",
                 outcome="success",
             )
+        else:
+            return
+        if not success:
+            self.root.after(0, self._append, "Memory warning", message)
 
     def _open_eye_guide(self) -> None:
         dialog = self.eye_legend_dialog
@@ -2454,6 +2582,24 @@ class DesktopAgent:
         self.transcript.insert(tk.END, "\n\n")
         self.transcript.see(tk.END)
         self.transcript.config(state=tk.DISABLED)
+
+    def _progress(self, text: str) -> None:
+        """Show a live status line in the response area (safe from any thread)."""
+        root = getattr(self, "root", None)
+        if root is not None:
+            root.after(0, self._append_progress, text)
+
+    def _append_progress(self, text: str) -> None:
+        transcript = getattr(self, "transcript", None)
+        if transcript is None:
+            return
+        transcript.config(state=tk.NORMAL)
+        transcript.insert(tk.END, f"• {text}\n", "progress")
+        transcript.see(tk.END)
+        transcript.config(state=tk.DISABLED)
+        status = getattr(self, "status", None)
+        if status is not None:
+            status.set(f"Working… {text}")
 
     def _send(self) -> None:
         if self.busy:
@@ -3194,9 +3340,25 @@ class DesktopAgent:
                     self, "system_prompt", self.messages[0].get("content", "")
                 )
                 mode_prompt = system_prompt_for_mode(base_prompt, mode)
-                self.messages[0]["content"] = inject_persistent_memory(
-                    mode_prompt, getattr(self, "memory", None), memory_query
-                )
+                try:
+                    memory_prompt = inject_persistent_memory(
+                        mode_prompt,
+                        getattr(self, "memory", None),
+                        memory_query,
+                        embed=lambda texts: embed_ollama_texts(configured_url, texts),
+                        embedding_cache_key=configured_url,
+                    )
+                except (MemoryEmbeddingError, OllamaEmbeddingError) as error:
+                    self.root.after(
+                        0, self._append, "Memory warning",
+                        f"Semantic retrieval unavailable; using keyword ranking: {error} "
+                        "To install the local embedding model, run "
+                        "'ollama pull nomic-embed-text:v1.5'.",
+                    )
+                    memory_prompt = inject_persistent_memory(
+                        mode_prompt, getattr(self, "memory", None), memory_query
+                    )
+                self.messages[0]["content"] = memory_prompt
             if mode == "Desktop control":
                 self.messages = compact_desktop_messages(self.messages)
             available_tools = tools_for_mode(mode, model_capabilities)
@@ -3221,9 +3383,13 @@ class DesktopAgent:
             out_of_bounds_focus_attempts = 0
             desktop_action_retry_used = False
             desktop_action_sent = False
+            prefer_single_file_writes = False
             completed_tools: set[str] = set()
+            written_paths: list[str] = []
+            tests_checked_at = 0
+            test_failures = 0
+            test_summary = ""
             step_nudges = 0
-            text_tool_retry_used = False
             desktop_request = str(self.messages[-1].get("content", ""))
             required_file_tools = required_workspace_tools(
                 desktop_request, mode
@@ -3231,7 +3397,7 @@ class DesktopAgent:
             write_requested = bool(
                 mode in {"Workspace files", "Coding project"}
                 and re.search(
-                    r"\b(write|save|update|fix|edit|modify|create|add\s+.*\bmethod|implement|patch)\b",
+                    r"\b(write|save|update|fix|edit|modify|create|creating|add\s+.*\bmethod|implement|patch)\b",
                     desktop_request.casefold(),
                 )
                 and re.search(
@@ -3349,9 +3515,19 @@ class DesktopAgent:
             else:
                 initial_response_tools = available_tools
 
-            for round_index in range(MAX_TOOL_ROUNDS):
+            max_tool_rounds = (
+                MAX_CODING_TOOL_ROUNDS if mode == "Coding project" else MAX_TOOL_ROUNDS
+            )
+            for round_index in range(max_tool_rounds):
+                text_tool_retry_used = False
                 self._raise_if_cancelled()
-                response_tools = available_tools
+                response_tools = (
+                    [
+                        tool for tool in available_tools
+                        if tool["function"]["name"] != "write_files"
+                    ]
+                    if prefer_single_file_writes else available_tools
+                )
                 if (
                     mode == "Desktop control"
                     and is_desktop_action_request(desktop_request)
@@ -3400,6 +3576,11 @@ class DesktopAgent:
                         )
                     elif round_index == 0:
                         response_tools = initial_response_tools
+                self._progress(
+                    f"Sending your request to {model}…"
+                    if round_index == 0
+                    else f"Sending the latest result to {model} to decide the next step…"
+                )
                 response = self._chat(
                     api_url,
                     model,
@@ -3415,7 +3596,22 @@ class DesktopAgent:
                     raise ValueError("Ollama returned a response without a message.")
                 tool_calls = message.get("tool_calls", [])
                 answer = message.get("content", "").strip()
-                if not tool_calls and answer and response.get("done_reason") == "length":
+                file_tool_missing = bool(
+                    required_file_tools
+                    and not completed_tools.intersection(required_file_tools)
+                )
+                write_tool_missing = bool(
+                    write_requested
+                    and not completed_tools.intersection({"write_file", "write_files"})
+                )
+                if (
+                    not tool_calls
+                    and answer
+                    and response.get("done_reason") == "length"
+                    and not is_text_tool_call(answer)
+                    and not write_tool_missing
+                    and not file_tool_missing
+                ):
                     continuation_messages = [dict(item) for item in self.messages]
                     continuation_parts = [answer]
                     continuation_still_truncated = True
@@ -3482,14 +3678,6 @@ class DesktopAgent:
                         **message,
                         "content": answer,
                     }
-                file_tool_missing = bool(
-                    required_file_tools
-                    and not completed_tools.intersection(required_file_tools)
-                )
-                write_tool_missing = bool(
-                    write_requested
-                    and not completed_tools.intersection({"write_file", "write_files"})
-                )
                 if (
                     not tool_calls
                     and answer
@@ -3506,9 +3694,10 @@ class DesktopAgent:
                         nudge_text = (
                             "\nThe user asked you to modify or write a file in the workspace, "
                             "but you only replied with text/code and made NO native tool call. "
-                            "No file was written. First call read_file on the target file if you "
-                            "have not read it yet, or call write_file / write_files now using the "
-                            "API's native tool-calling format. Do not paste code in chat."
+                            "No write tool has completed in this turn. Inspect existing "
+                            "files before editing them; for a new file, call write_file "
+                            "or write_files using the API's native tool-calling format. "
+                            "Do not paste code in chat."
                         )
                     elif file_tool_missing:
                         nudge_text = (
@@ -3533,6 +3722,30 @@ class DesktopAgent:
                         **retry_messages[0],
                         "content": retry_messages[0]["content"] + nudge_text,
                     }
+                    if prefer_single_file_writes and write_tool_missing:
+                        response_tools = [
+                            tool for tool in response_tools
+                            if tool["function"]["name"] in {
+                                "list_files", "read_file", "view_image", "write_file"
+                            }
+                        ]
+                        retry_messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Continue the original request. No file-writing tool "
+                                    "has completed in this turn. Call write_file for one file using a "
+                                    "workspace-relative path and its complete content. "
+                                    "If you need to inspect existing files first, use "
+                                    "list_files or read_file. Do not merely describe "
+                                    "the steps or print a JSON tool call."
+                                ),
+                            }
+                        )
+                    self._progress(
+                        "The model replied with text instead of acting; asking "
+                        f"{model} again with a focused instruction…"
+                    )
                     response = self._chat(
                         api_url,
                         model,
@@ -3555,40 +3768,69 @@ class DesktopAgent:
                         )
                     tool_calls = message.get("tool_calls", [])
                     answer = message.get("content", "").strip()
-                    if not tool_calls and answer and is_text_tool_call(answer):
+                if not tool_calls and answer and is_text_tool_call(answer):
+                    recovered = (
+                        recover_workspace_text_tool_call(answer, response_tools)
+                        if mode in {"Workspace files", "Coding project"}
+                        and (write_requested or required_file_tools)
+                        and text_tool_retry_used
+                        and response.get("done_reason") != "length"
+                        else None
+                    )
+                    read_only_calls = (
+                        recover_read_only_text_tool_calls(answer, response_tools)
+                        if recovered is None
+                        and mode in {"Workspace files", "Coding project"}
+                        and text_tool_retry_used
+                        and response.get("done_reason") != "length"
+                        else []
+                    )
+                    if read_only_calls:
+                        recovered = read_only_calls[0]
+                    if recovered is None:
+                        preview = answer[:1000]
+                        truncation = " (truncated)" if len(answer) > len(preview) else ""
                         raise RuntimeError(
-                            "The model emitted a JSON tool call as plain text instead "
-                            "of a native tool call, so no action was run. Try "
-                            "switching models (e.g. qwen2.5-coder:7b or llama3.1:8b) "
-                            "or re-running the turn."
+                            "The model returned an invalid or ambiguous tool call as "
+                            "plain text after a retry. No tool was run from that "
+                            "response; earlier approved actions may have completed. "
+                            "Try a different tool-calling model or re-run the turn.\n\n"
+                            f"Unexecuted model reply{truncation}:\n{preview}"
                         )
-                    if (
-                        not tool_calls
-                        and answer
-                        and write_requested
-                        and not completed_tools.intersection({"write_file", "write_files"})
-                    ):
-                        raise RuntimeError(
-                            "The model replied with text instead of calling write_file / "
-                            "write_files, so no file was modified. Switch to a stronger "
-                            "tool-calling model (such as qwen2.5-coder:7b or llama3.1:8b) "
-                            "and retry."
-                        )
-                    if (
-                        not tool_calls
-                        and answer
-                        and (
-                            required_file_tools
-                            and not completed_tools.intersection(
-                                required_file_tools
-                            )
-                        )
-                    ):
-                        raise RuntimeError(
-                            "The model did not use the required workspace file tool "
-                            "after a retry. No file-based answer was accepted. Try a "
-                            "different model or rephrase the file request."
-                        )
+                    tool_calls = read_only_calls or [recovered]
+                    message = {"role": "assistant", "content": "", "tool_calls": tool_calls}
+                    answer = ""
+                    self.root.after(
+                        0, self._append, "Tool recovery",
+                        f"Recovered {recovered['function']['name']} from standalone "
+                        "tool-call text; normal checks and approvals still apply.",
+                    )
+                if (
+                    not tool_calls
+                    and answer
+                    and write_requested
+                    and not completed_tools.intersection({"write_file", "write_files"})
+                ):
+                    preview = answer[:1000]
+                    truncation = " (truncated)" if len(answer) > len(preview) else ""
+                    raise RuntimeError(
+                        "The model replied with text instead of calling write_file / "
+                        "write_files; no write tool completed in this turn. Earlier "
+                        "approved actions may have completed. Try a different "
+                        "tool-calling model or re-run the turn.\n\n"
+                        f"Unexecuted model reply{truncation}:\n{preview}"
+                    )
+                if (
+                    not tool_calls
+                    and answer
+                    and required_file_tools
+                    and not completed_tools.intersection(required_file_tools)
+                ):
+                    raise RuntimeError(
+                        "The model did not use the required workspace file tool "
+                        "after a retry. No file-based answer was accepted. Try a "
+                        "different model or rephrase the file request."
+                    )
                 if (
                     not tool_calls
                     and mode == "Desktop control"
@@ -3636,6 +3878,9 @@ class DesktopAgent:
                             "visible; otherwise explain what is blocking the action."
                         ),
                     }
+                    self._progress(
+                        f"The model did not use a tool; asking {model} again…"
+                    )
                     response = self._chat(
                         api_url,
                         model,
@@ -3749,6 +3994,61 @@ class DesktopAgent:
                             turn_metrics
                         )
                         return
+                    if (
+                        mode == "Coding project"
+                        and written_paths
+                        and getattr(self, "workspace", None) is not None
+                        and len(written_paths) > tests_checked_at
+                    ):
+                        tests_checked_at = len(written_paths)
+                        test_command = workspace_test_command(self.workspace)
+                        if test_command:
+                            self.root.after(
+                                0, self._append, "Tests",
+                                "Running the workspace test_*.py scripts "
+                                "(approval required).",
+                            )
+                            self._progress("Running the workspace tests…")
+                            test_result, _ = self._execute_tool(
+                                "run_command", {"command": test_command}
+                            )
+                            if test_result == "Action denied by the user.":
+                                test_summary = "Tests were not run: the command was denied."
+                            elif test_result.startswith("Command timed out"):
+                                test_summary = (
+                                    "Tests were stopped at the time limit; "
+                                    "results are unknown."
+                                )
+                            elif test_result.startswith("Exit code: 0"):
+                                test_summary = "Tests run by Green Man: passed."
+                            elif test_result.startswith("Exit code: 5"):
+                                test_summary = (
+                                    "Tests run by Green Man: no tests were collected."
+                                )
+                            else:
+                                test_failures += 1
+                                test_summary = (
+                                    "Tests run by Green Man: FAILED. Output:\n"
+                                    + test_result[:3000]
+                                )
+                                if (
+                                    test_failures <= MAX_TEST_FIX_ATTEMPTS
+                                    and round_index + 1 < max_tool_rounds
+                                ):
+                                    self.messages.append(message)
+                                    self.messages.append(
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                "The workspace tests failed after your "
+                                                "changes. Fix the code with write_file "
+                                                "(full file contents), then stop.\n\n"
+                                                + test_result[:4000]
+                                            ),
+                                        }
+                                    )
+                                    test_summary = ""
+                                    continue
                     self.messages.append(message)
                     if launched_application is not None and not actions_after_launch:
                         if launch_verified_present is True:
@@ -3803,6 +4103,23 @@ class DesktopAgent:
                             f"{verification_note} Inspect the verification screenshot "
                             f"at {last_verification_path}. No further click was sent."
                         )
+                    if written_paths:
+                        paths = "\n".join(f"- {json.dumps(path)}" for path in written_paths)
+                        answer += (
+                            f"\n\nFiles written this turn:\n{paths}\n"
+                            "File writes alone do not verify that the request is "
+                            "complete or that the code works."
+                        )
+                        if self.workspace is not None:
+                            self._progress("Checking Python syntax of the written files…")
+                            syntax = python_syntax_report(self.workspace, written_paths)
+                            if syntax:
+                                answer += (
+                                    "\n\nSyntax check run by Green Man (syntax only, "
+                                    "not behavior):\n" + "\n".join(syntax)
+                                )
+                        if test_summary:
+                            answer += "\n\n" + test_summary
                     self.root.after(0, self._finish, answer, None, False, turn_metrics)
                     return
 
@@ -3941,6 +4258,7 @@ class DesktopAgent:
                             )
                         else:
                             self._track_step(str(name), arguments)
+                            self._progress(describe_tool_action(str(name), arguments))
                             try:
                                 result, images = self._execute_tool(name, arguments)
                             except WorkspacePathError as error:
@@ -3954,10 +4272,41 @@ class DesktopAgent:
                                     "relative paths within the workspace.",
                                     None,
                                 )
+                        if (
+                            name == "write_files"
+                            and result.startswith(
+                                "Action blocked: write_files needs a non-empty 'files' list."
+                            )
+                        ):
+                            if not prefer_single_file_writes:
+                                self.root.after(
+                                    0, self._append, "Tool recovery",
+                                    "The model supplied an empty file batch. Switching "
+                                    "to single-file writes; each write needs approval.",
+                                )
+                            prefer_single_file_writes = True
+                            result += (
+                                " For the rest of this request, use write_file once "
+                                "per file with both 'path' and the full 'content'. "
+                                "Each write requires approval."
+                            )
                         denied = result == "Action denied by the user."
+                        if denied:
+                            self._progress("You denied that action; nothing was changed.")
+                        elif result.startswith("Action blocked:"):
+                            self._progress(result.splitlines()[0][:160])
+                        elif name == "run_command":
+                            self._progress(result.splitlines()[0][:160])
+                        elif result.startswith("Wrote "):
+                            self._progress(result.splitlines()[0][:160])
                         self._learn_from_tool_outcome(str(name), arguments, result, denied)
                         if not denied and not result.startswith("Action blocked:"):
                             completed_tools.add(str(name))
+                        if result.startswith("Wrote "):
+                            if name == "write_file":
+                                written_paths.append(arguments["path"])
+                            elif name == "write_files":
+                                written_paths.extend(entry["path"] for entry in arguments["files"])
                         if name == "list_windows" and not result.startswith(
                             "Action blocked:"
                         ):
@@ -4290,7 +4639,7 @@ class DesktopAgent:
 
             sequence = " -> ".join(tool_trace) if tool_trace else "no tools"
             raise RuntimeError(
-                f"Stopped after {MAX_TOOL_ROUNDS} tool rounds without completing the "
+                f"Stopped after {max_tool_rounds} tool rounds without completing the "
                 f"desktop task. Tool sequence: {sequence}. Try one clear action at a "
                 "time. If you share this tool sequence, it will help identify the "
                 "repeating step."
@@ -4353,6 +4702,10 @@ class DesktopAgent:
             },
         }
         request_messages = payload_data["messages"]
+        writes_files = any(
+            tool.get("function", {}).get("name") in {"write_file", "write_files"}
+            for tool in tools
+        )
         has_images = any(
             isinstance(item, dict) and item.get("images")
             for item in request_messages
@@ -4374,15 +4727,21 @@ class DesktopAgent:
                 "num_predict": TOOL_CALL_RESPONSE_TOKENS,
                 "temperature": 0.2,
             }
+        if writes_files and not has_images:
+            payload_data["options"]["num_predict"] = FILE_TOOL_CALL_RESPONSE_TOKENS
         if tools:
             payload_data["tools"] = tools
         request_timeout = (
             OLLAMA_IMAGE_TOOL_TIMEOUT_SECONDS
             if has_images and tools
-            else OLLAMA_REQUEST_TIMEOUT_SECONDS
+            else (
+                OLLAMA_FILE_TOOL_TIMEOUT_SECONDS
+                if writes_files else OLLAMA_REQUEST_TIMEOUT_SECONDS
+            )
         )
         payload = json.dumps(payload_data).encode("utf-8")
         request = Request(api_url, data=payload, headers={"Content-Type": "application/json"})
+        self._chat_thread_ident = threading.get_ident()
         try:
             with urlopen(
                 request, timeout=request_timeout
@@ -4396,11 +4755,13 @@ class DesktopAgent:
                     with self.active_response_lock:
                         self.active_response = None
         except HTTPError as error:
+            self._raise_if_cancelled()
             detail = error.read(1000).decode("utf-8", errors="replace").strip()
             raise RuntimeError(
                 ollama_http_error_message(api_url, error.code, detail)
             ) from error
         except URLError as error:
+            self._raise_if_cancelled()
             if isinstance(error.reason, TimeoutError):
                 raise RuntimeError(
                     f"Ollama did not respond within "
@@ -4412,13 +4773,21 @@ class DesktopAgent:
                 "Check that Ollama is running and the model is available."
             ) from error
         except TimeoutError as error:
+            self._raise_if_cancelled()
             raise RuntimeError(
                 f"Ollama did not respond within {request_timeout} "
                 "seconds. The model may be taking too long; try a shorter request "
                 "or use Stop to cancel."
             ) from error
         except json.JSONDecodeError as error:
+            self._raise_if_cancelled()
             raise RuntimeError("Ollama returned invalid JSON.") from error
+        except (OSError, http.client.HTTPException):
+            self._raise_if_cancelled()
+            raise
+        finally:
+            with _ACTIVE_SOCKETS_LOCK:
+                _ACTIVE_SOCKETS.pop(threading.get_ident(), None)
         if not isinstance(result, dict):
             raise RuntimeError("Ollama returned an unexpected response.")
         if result.get("error"):
@@ -4562,36 +4931,71 @@ class DesktopAgent:
         if name == "write_file":
             if self.workspace is None:
                 raise ValueError("Choose a workspace folder before using file tools.")
-            target = resolve_workspace_path(self.workspace, str(args["path"]))
+            path = args.get("path")
+            content = args.get("content")
+            if not isinstance(path, str) or not path.strip() or not isinstance(content, str):
+                return (
+                    "Action blocked: write_file needs a non-empty string 'path' and "
+                    "string 'content'. No file changed. Provide the full file contents.",
+                    None,
+                )
+            target = resolve_workspace_path(self.workspace, path)
             if target.is_dir():
                 return (
                     "Action blocked: the requested path is a directory, not a file. "
                     "Use list_files to inspect it or choose a file path for write_file.",
                     None,
                 )
-            target.parent.mkdir(parents=True, exist_ok=True)
+            if has_escaped_line_breaks(target, content):
+                return (
+                    f"Action blocked: {path!r} appears to contain literal '\\n' "
+                    "sequences instead of line breaks. No file changed. Resend "
+                    "the complete content with real line breaks, preserving "
+                    "escapes inside string literals.",
+                    None,
+                )
             approval_args = {**args, "resolved_path": str(target)}
         if name == "write_files":
             if self.workspace is None:
                 raise ValueError("Choose a workspace folder before using file tools.")
-            batch = args.get("files")
-            if not isinstance(batch, list) or not batch:
-                raise ValueError("write_files needs a non-empty 'files' list.")
-            if len(batch) > 50:
-                raise ValueError("write_files supports at most 50 files per call.")
-            seen: dict[str, Path] = {}
-            for entry in batch:
-                if not isinstance(entry, dict):
-                    raise ValueError("Each entry in 'files' must have 'path' and 'content'.")
-                rel = str(entry.get("path", ""))
-                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-                    raise ValueError(f"Invalid file path in batch: {rel!r}.")
-                dest = resolve_workspace_path(self.workspace, rel)
-                if dest.is_dir():
-                    raise ValueError(f"Batch path is a directory, not a file: {rel!r}.")
-                if rel in seen:
-                    raise ValueError(f"Duplicate path in batch: {rel!r}.")
-                seen[rel] = dest
+            try:
+                batch = args.get("files")
+                if not isinstance(batch, list) or not batch:
+                    raise ValueError("write_files needs a non-empty 'files' list.")
+                if len(batch) > 50:
+                    raise ValueError("write_files supports at most 50 files per call.")
+                seen: dict[str, Path] = {}
+                destinations: set[Path] = set()
+                for entry in batch:
+                    if (
+                        not isinstance(entry, dict)
+                        or not isinstance(entry.get("path"), str)
+                        or not isinstance(entry.get("content"), str)
+                    ):
+                        raise ValueError("Each entry in 'files' must have string 'path' and 'content'.")
+                    rel = entry["path"]
+                    if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+                        raise ValueError(f"Invalid file path in batch: {rel!r}.")
+                    dest = resolve_workspace_path(self.workspace, rel)
+                    if dest.is_dir():
+                        raise ValueError(f"Batch path is a directory, not a file: {rel!r}.")
+                    if has_escaped_line_breaks(dest, entry["content"]):
+                        raise ValueError(
+                            f"{rel!r} appears to contain literal '\\n' sequences "
+                            "instead of line breaks; resend its content with real "
+                            "line breaks, preserving escapes inside string literals."
+                        )
+                    if dest in destinations:
+                        raise ValueError(f"Duplicate path in batch: {rel!r}.")
+                    seen[rel] = dest
+                    destinations.add(dest)
+            except ValueError as error:
+                return (
+                    f"Action blocked: {error} No files changed. Provide a non-empty "
+                    "'files' list of objects with relative 'path' and complete string "
+                    "'content', or use write_file for a single file.",
+                    None,
+                )
             approval_args = {
                 "files": [
                     {"path": rel, "resolved_path": str(seen[rel])}
@@ -4935,6 +5339,7 @@ class DesktopAgent:
 
             content = str(args["content"])
             try:
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
             except IsADirectoryError:
                 return (
@@ -4947,13 +5352,42 @@ class DesktopAgent:
         if name == "run_command":
             command = str(args["command"])
             cwd = self.workspace or Path.home()
-            result = subprocess.run(
+            process = subprocess.Popen(
                 ["/bin/bash", "--noprofile", "--norc", "-c", command],
                 cwd=cwd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=30,
-                check=False,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + COMMAND_TIMEOUT_SECONDS
+            try:
+                while True:
+                    try:
+                        stdout, stderr = process.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        cancel_event = getattr(self, "cancel_event", None)
+                        if cancel_event is not None and cancel_event.is_set():
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.communicate()
+                            raise QueryCancelled()
+                        if time.monotonic() >= deadline:
+                            raise
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate()
+                output = ((stdout or "") + (stderr or "")).strip()[:12_000]
+                return (
+                    f"Command timed out after {COMMAND_TIMEOUT_SECONDS} seconds and was stopped. It was "
+                    "still running, which is expected for a GUI app or server; this "
+                    "does not indicate a failure. Do not rerun it to test; check "
+                    "syntax with python3 -m py_compile instead."
+                    + (f"\nOutput so far:\n{output}" if output else ""),
+                    None,
+                )
+            result = subprocess.CompletedProcess(
+                process.args, process.returncode, stdout, stderr
             )
             output = (result.stdout + result.stderr).strip()
             if len(output) > 12_000:
@@ -5018,10 +5452,28 @@ class DesktopAgent:
             return True
         completed = threading.Event()
         decision: list[bool] = []
+        self._progress(f"Waiting for your approval: {describe_tool_action(name, args)}")
         self.root.after(0, self._show_approval, name, args, decision, completed)
-        if not completed.wait(timeout=300):
-            raise TimeoutError("Approval timed out; the action was not run.")
+        deadline = time.monotonic() + 300
+        while not completed.wait(timeout=0.2):
+            cancel_event = getattr(self, "cancel_event", None)
+            if cancel_event is not None and cancel_event.is_set():
+                self.root.after(0, self._dismiss_approval, completed)
+                raise QueryCancelled()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Approval timed out; the action was not run.")
         return decision[0]
+
+    def _dismiss_approval(self, completed: threading.Event) -> None:
+        pending = getattr(self, "_pending_approval", None)
+        if pending is not None and pending[0] is completed:
+            self._pending_approval = None
+            try:
+                pending[1].grab_release()
+                pending[1].destroy()
+            except tk.TclError:
+                pass
+        completed.set()
 
     @staticmethod
     def _complete_approval(
@@ -5044,6 +5496,7 @@ class DesktopAgent:
 
         dialog = tk.Toplevel(self.root)
         dialog.title("Confirm assistant action")
+        self._pending_approval = (completed, dialog)
         dialog.configure(bg=THEME_COLORS["background"])
         dialog.transient(self.root)
         dialog.grab_set()

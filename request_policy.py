@@ -3,12 +3,133 @@ from __future__ import annotations
 import json
 import re
 
+
+WORKSPACE_TEXT_TOOLS = frozenset(
+    {"list_files", "read_file", "view_image", "write_file", "write_files", "run_command"}
+)
+
+
+def recover_workspace_text_tool_call(content: str, tools: list[dict]) -> dict | None:
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    def matches_schema(value: object, schema: dict) -> bool:
+        if schema.get("type") == "string":
+            return isinstance(value, str)
+        if schema.get("type") == "object":
+            if not isinstance(value, dict):
+                return False
+            properties = schema.get("properties", {})
+            required = schema.get("required", [])
+            return (
+                all(key in value for key in required)
+                and all(
+                    key in properties and matches_schema(item, properties[key])
+                    for key, item in value.items()
+                )
+            )
+        if schema.get("type") == "array":
+            return (
+                isinstance(value, list)
+                and schema.get("minItems", 0) <= len(value)
+                and len(value) <= schema.get("maxItems", len(value))
+                and all(matches_schema(item, schema["items"]) for item in value)
+            )
+        return False
+
+    raw_newlines = False
+    try:
+        parsed = json.loads(
+            content, object_pairs_hook=unique_object, parse_constant=reject_constant
+        )
+    except (ValueError, RecursionError):
+        inside_string = False
+        escaped = False
+        for character in content:
+            if not inside_string:
+                if character == '"':
+                    inside_string = True
+            elif escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                inside_string = False
+            elif ord(character) < 32:
+                if character not in "\r\n":
+                    return None
+                raw_newlines = True
+        if not raw_newlines:
+            return None
+        try:
+            parsed = json.loads(
+                content, object_pairs_hook=unique_object,
+                parse_constant=reject_constant, strict=False,
+            )
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    if set(parsed) == {"function"} and isinstance(parsed["function"], dict):
+        parsed = parsed["function"]
+    if set(parsed) == {"name", "parameters"}:
+        name, arguments = parsed["name"], parsed["parameters"]
+    elif set(parsed) == {"name", "arguments"}:
+        name, arguments = parsed["name"], parsed["arguments"]
+    elif set(parsed) == {"tool", "arguments"}:
+        name, arguments = parsed["tool"], parsed["arguments"]
+    else:
+        return None
+    if not isinstance(name, str) or name not in WORKSPACE_TEXT_TOOLS:
+        return None
+    if raw_newlines and (
+        name != "write_file"
+        or not isinstance(arguments, dict)
+        or not isinstance(arguments.get("path"), str)
+        or "\n" in arguments["path"]
+        or "\r" in arguments["path"]
+    ):
+        return None
+    for tool in tools:
+        function = tool.get("function", {})
+        if function.get("name") == name and matches_schema(
+            arguments, function.get("parameters", {})
+        ):
+            return {"function": {"name": name, "arguments": arguments}}
+    return None
+
+
+def recover_read_only_text_tool_calls(content: str, tools: list[dict]) -> list[dict]:
+    """Recover leading read-only calls printed as text; ignore prose and stop at the first other call."""
+    calls: list[dict] = []
+    for line in content.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        call = recover_workspace_text_tool_call(line, tools)
+        if call is None or call["function"]["name"] not in {"list_files", "read_file"}:
+            break
+        calls.append(call)
+    return calls
+
+
 def is_text_tool_call(content: str) -> bool:
     def is_tool_object(value: object) -> bool:
         return isinstance(value, dict) and (
             (
                 isinstance(value.get("name"), str)
-                and isinstance(value.get("parameters"), dict)
+                and (
+                    isinstance(value.get("parameters"), dict)
+                    or isinstance(value.get("arguments"), dict)
+                )
             )
             or (
                 isinstance(value.get("tool"), str)
@@ -41,6 +162,25 @@ def is_text_tool_call(content: str) -> bool:
 
     if any(is_tool_object(value) for value in candidates):
         return True
+
+    # Recognition is permissive only for known workspace tools; execution is not.
+    permissive_decoder = json.JSONDecoder(strict=False)
+    for index, character in enumerate(stripped):
+        if character != "{":
+            continue
+        try:
+            value, _ = permissive_decoder.raw_decode(stripped[index:])
+        except json.JSONDecodeError:
+            continue
+        if not is_tool_object(value):
+            continue
+        function = value.get("function")
+        name = (
+            function.get("name") if isinstance(function, dict)
+            else value.get("name", value.get("tool"))
+        )
+        if isinstance(name, str) and name in WORKSPACE_TEXT_TOOLS:
+            return True
 
     normalized = " ".join(stripped.casefold().split())
     tool_result_claims = (

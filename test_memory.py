@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from memory import (
     DEFAULT_MEMORY_CATEGORY,
@@ -47,11 +48,10 @@ class PersistentMemoryTests(unittest.TestCase):
             memory.add("The Green Man repository uses Python.", "project")
             memory.add("Use the accessible title for window actions.", "correction")
 
-            selected = memory.relevant("How should Python tests run?", limit=1)
-
-            self.assertEqual(len(selected), 1)
-            self.assertIn("repository", selected[0]["fact"])
-            prompt = memory.format_for_prompt("window title", limit=1)
+            selected = memory.format_for_prompt("How should Python tests run?", max_injected=1)
+            self.assertIn("repository", selected)
+            self.assertNotIn("accessible title", selected)
+            prompt = memory.format_for_prompt("window title", max_injected=1)
             self.assertIn("accessible title", prompt)
             self.assertNotIn("repository uses Python", prompt)
 
@@ -91,20 +91,35 @@ class PersistentMemoryTests(unittest.TestCase):
             memory = PersistentMemory(path)
             self.assertTrue(memory.add("Keep this memory.", "general")[0])
 
-            original_write = memory._write_locked
-
-            def fail_write(_items: list[dict[str, str]]) -> bool:
-                memory.save_error = "Simulated save error."
-                return False
-
-            memory._write_locked = fail_write  # type: ignore[method-assign]
-            success, message = memory.forget("Keep this")
-            memory._write_locked = original_write  # type: ignore[method-assign]
+            with patch.object(memory, "_save_locked", side_effect=OSError("Simulated save error.")):
+                success, message = memory.forget("Keep this")
 
             self.assertFalse(success)
             self.assertIn("Simulated save error", message)
             self.assertEqual(len(memory.items), 1)
             self.assertEqual(len(PersistentMemory(path).items), 1)
+
+    def test_add_rolls_back_reinforcement_when_save_fails(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "memories.json"
+            memory = PersistentMemory(path)
+            self.assertTrue(memory.add("Keep this memory.", "general")[0])
+            with patch.object(memory, "_save_locked", side_effect=OSError("disk full")):
+                success, message = memory.add("Keep this memory.", "preference")
+            self.assertFalse(success)
+            self.assertIn("disk full", message)
+            self.assertEqual(memory.items, PersistentMemory(path).items)
+
+    def test_record_episode_reports_failed_save(self) -> None:
+        with TemporaryDirectory() as folder:
+            memory = PersistentMemory(Path(folder) / "memories.json")
+            with patch.object(memory, "_save_locked", side_effect=OSError("disk full")):
+                success, message = memory.record_episode(
+                    tool_name="run_command", summary="command failed", outcome="error"
+                )
+            self.assertFalse(success)
+            self.assertIn("disk full", message)
+            self.assertEqual(memory.items, [])
 
 
 if __name__ == "__main__":

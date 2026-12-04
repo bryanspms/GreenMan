@@ -11,6 +11,7 @@ from tkinter import ttk
 from threading import Event, Lock
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from workspace import find_test_scripts, python_syntax_report, workspace_test_command
 from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
@@ -30,6 +31,7 @@ from app import (
     MAX_CODING_TOOL_ROUNDS,
     TOOL_CALL_RESPONSE_TOKENS,
     OLLAMA_REQUEST_TIMEOUT_SECONDS,
+    OLLAMA_FILE_TOOL_TIMEOUT_SECONDS,
     OLLAMA_IMAGE_TOOL_TIMEOUT_SECONDS,
     MAX_IMAGE_BYTES,
     SYSTEM_PROMPT,
@@ -68,6 +70,8 @@ from app import (
     save_user_preferences,
     read_cpu_counters,
     read_system_status,
+    recover_read_only_text_tool_calls,
+    recover_workspace_text_tool_call,
     scale_screenshot_coordinates,
     point_within_window,
     suggested_focus_coordinates,
@@ -259,6 +263,9 @@ class EyeLegendIntegrationTests(unittest.TestCase):
             "app.preferences_path", return_value=Path(folder) / "preferences.json"
         ), patch("app.piper_voice_directory", return_value=Path(folder)):
             pending_before = set(root.tk.splitlist(root.tk.call("after", "info")))
+            refresh_patch = patch.object(DesktopAgent, "_refresh_ollama_models")
+            refresh_patch.start()
+            self.addCleanup(refresh_patch.stop)
             agent = DesktopAgent(root)
             pending_after = set(root.tk.splitlist(root.tk.call("after", "info")))
             for callback in pending_after - pending_before:
@@ -488,6 +495,7 @@ class SpeechControlTests(unittest.TestCase):
         self.agent._sound_effect_errors = queue.SimpleQueue()
         self.agent.status = Mock()
         self.agent._speech_event = None
+        self.agent._document_reading_cancel_event = None
         self.agent._speech_events_after = None
         self.agent.system_status_after = None
         self.agent.busy = False
@@ -705,6 +713,9 @@ class VoiceDirectoryUITests(unittest.TestCase):
             with patch("app.preferences_path", return_value=preferences), patch(
                 "app.piper_voice_directory", return_value=base / "default"
             ), patch("app.filedialog.askdirectory", return_value=str(voices)):
+                refresh_patch = patch.object(DesktopAgent, "_refresh_ollama_models")
+                refresh_patch.start()
+                self.addCleanup(refresh_patch.stop)
                 agent = DesktopAgent(root)
                 root.update_idletasks()
                 buttons = [
@@ -882,6 +893,9 @@ class ModelLoadingUITests(unittest.TestCase):
         with TemporaryDirectory() as folder, patch(
             "app.preferences_path", return_value=Path(folder) / "preferences.json"
         ), patch("app.piper_voice_directory", return_value=Path(folder)):
+            refresh_patch = patch.object(DesktopAgent, "_refresh_ollama_models")
+            refresh_patch.start()
+            self.addCleanup(refresh_patch.stop)
             agent = DesktopAgent(root)
             agent._save_preferences = Mock()
             for button in (
@@ -1018,6 +1032,7 @@ class WorkspacePathTests(unittest.TestCase):
             agent.speech_volume = agent.speech_speed = agent.speech_pitch = 100
             agent.image_context_tokens = IMAGE_CONTEXT_TOKENS
             agent.image_context_choice = Mock(get=Mock(return_value="4096"))
+            agent.record_approved_actions = Mock(get=Mock(return_value=False))
             agent.status = Mock()
             agent.active_response_lock = Lock()
             agent.active_response = None
@@ -1748,7 +1763,7 @@ class ToolCallResponseTests(unittest.TestCase):
                 self.assertIn("correction", remember_properties["category"]["enum"])
 
     def test_desktop_context_budget_accounts_for_screenshot_request(self) -> None:
-        self.assertEqual(IMAGE_CONTEXT_TOKENS, 16384)
+        self.assertEqual(IMAGE_CONTEXT_TOKENS, 4096)
 
     def test_approval_releases_dialog_before_waking_action_thread(self) -> None:
         calls = []
@@ -2301,7 +2316,8 @@ class ToolCallResponseTests(unittest.TestCase):
 
         payload = json.loads(urlopen.call_args.args[0].data)
         self.assertNotIn("think", payload)
-        self.assertNotIn("options", payload)
+        self.assertEqual(payload["options"]["num_ctx"], 16384)
+        self.assertNotIn("temperature", payload["options"])
 
     def test_qwen_tool_request_uses_bounded_generation_options(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
@@ -2360,6 +2376,9 @@ class ToolCallResponseTests(unittest.TestCase):
                 "num_predict": FILE_TOOL_CALL_RESPONSE_TOKENS,
                 "temperature": 0.2,
             },
+        )
+        self.assertEqual(
+            urlopen.call_args.kwargs["timeout"], OLLAMA_FILE_TOOL_TIMEOUT_SECONDS
         )
 
     def test_qwen_image_tool_request_uses_bounded_generation_options(self) -> None:
@@ -2586,7 +2605,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             side_effect=[
                 {
@@ -2640,7 +2659,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         screenshot_data = base64.b64encode(b"\xff\xd8\xffscreen").decode("ascii")
         agent._chat = Mock(
             side_effect=[
@@ -2717,7 +2736,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         screenshot_data = base64.b64encode(b"\xff\xd8\xffscreen").decode("ascii")
         focus_call = {
             "message": {
@@ -2768,7 +2787,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         screenshot_data = base64.b64encode(b"\xff\xd8\xffscreen").decode("ascii")
         agent._chat = Mock(
             side_effect=[
@@ -2898,7 +2917,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         target = AccessibleWindow(
             "Google Chrome",
             "Green Man docs - Google Chrome",
@@ -2986,7 +3005,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         application = DesktopApplication(
             "Google Chrome",
             "google-chrome.desktop",
@@ -3081,7 +3100,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         application = DesktopApplication(
             "Google Chrome",
             "google-chrome.desktop",
@@ -3212,7 +3231,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             side_effect=[
                 {
@@ -3263,7 +3282,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             side_effect=[
                 {
@@ -3340,7 +3359,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         same_point_call = {
             "message": {
                 "role": "assistant",
@@ -3387,7 +3406,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             side_effect=[
                 {
@@ -3455,7 +3474,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             return_value={
                 "message": {
@@ -3590,6 +3609,501 @@ class ToolCallResponseTests(unittest.TestCase):
         self.assertFalse(is_text_tool_call('{"name":"Ada"}'))
         self.assertFalse(is_text_tool_call("Hello, how can I help?"))
 
+    def test_detects_malformed_tool_json_with_raw_newlines(self) -> None:
+        malformed = (
+            '{"name": "write_file", "parameters": {"content":"import pygame\n'
+            'Initialize Pygame\npygame.init()\n","path":"game/SimonLikeGame.py"}}'
+        )
+        self.assertTrue(is_text_tool_call(malformed))
+        self.assertEqual(
+            recover_workspace_text_tool_call(malformed, tools_for_mode("Coding project")),
+            {"function": {"name": "write_file", "arguments": {
+                "path": "game/SimonLikeGame.py",
+                "content": "import pygame\nInitialize Pygame\npygame.init()\n",
+            }}},
+        )
+        self.assertFalse(is_text_tool_call('{"name":"Ada","parameters":{"text":"a\nb"}}'))
+
+    def test_malformed_text_write_after_empty_batch_is_not_accepted(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Can you continue with creating the application according to the README.md?"},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock()
+            malformed = (
+                '{"name": "write_file", "parameters": {"content":"import pygame\n'
+                'pygame.init()\n","content":"duplicate","path":"game/SimonLikeGame.py"}}'
+            )
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": []}}}
+                ]}},
+                {"message": {"role": "assistant", "content": malformed}},
+                {"message": {"role": "assistant", "content": malformed}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            self.assertEqual(agent._chat.call_count, 3)
+            agent._request_approval.assert_not_called()
+            self.assertEqual(list(agent.workspace.iterdir()), [])
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertEqual(answer, "")
+            self.assertIn("invalid or ambiguous tool call", error)
+            self.assertIn("No tool was run", error)
+
+    def test_raw_newline_write_recovery_requires_approval(self) -> None:
+        for approved in (False, True):
+            with self.subTest(approved=approved), TemporaryDirectory() as folder:
+                agent = DesktopAgent.__new__(DesktopAgent)
+                agent.workspace = Path(folder)
+                agent.messages = [
+                    {"role": "system", "content": "System prompt."},
+                    {"role": "user", "content": "Continue creating the application in the workspace."},
+                ]
+                agent.root = Mock()
+                agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+                agent._append = Mock()
+                agent._finish = Mock()
+                agent._track_step = Mock()
+                agent.screen_observed = False
+                agent._request_approval = Mock(return_value=approved)
+                malformed = '{"name":"write_file","parameters":{"path":"main.py","content":"print(1)\nprint(2)\n"}}'
+                agent._chat = Mock(side_effect=[
+                    {"message": {"role": "assistant", "content": malformed}},
+                    {"message": {"role": "assistant", "content": malformed}},
+                    {"message": {"role": "assistant", "content": "Updated main.py."}},
+                ])
+
+                agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+                agent._request_approval.assert_called_once()
+                if approved:
+                    self.assertEqual((agent.workspace / "main.py").read_text(), "print(1)\nprint(2)\n")
+                    self.assertIsNone(agent._finish.call_args.args[1])
+                else:
+                    self.assertFalse((agent.workspace / "main.py").exists())
+                    self.assertIn("denied", agent._finish.call_args.args[0])
+
+    def test_application_creation_retry_after_empty_batch_is_focused(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "The app is blank. Can you continue with creating the application according to the README.md?"},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            malformed = '{"name":"write_file","parameters":{"path":"main.py","content":"print(1)\n"}}'
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": []}}}
+                ]}},
+                {"message": {"role": "assistant", "content": malformed}},
+                {"message": {"role": "assistant", "content":
+                    '{"name":"write_file","parameters":{"path":"main.py","content":"print(1)\\n"}}'}},
+                {"message": {"role": "assistant", "content": "Updated main.py."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            retry = agent._chat.call_args_list[2].kwargs
+            self.assertIn("Call write_file for one file", retry["messages"][-1]["content"])
+            self.assertEqual(
+                {tool["function"]["name"] for tool in retry["tools"]},
+                {"list_files", "read_file", "view_image", "write_file"},
+            )
+            agent._request_approval.assert_called_once()
+            self.assertEqual((agent.workspace / "main.py").read_text(), "print(1)\n")
+            self.assertIsNone(agent._finish.call_args.args[1])
+
+    def test_malformed_text_write_can_retry_with_native_approved_call(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Continue creating the application."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "content":
+                    '{"name":"write_file","parameters":{"path":"main.py","content":"print(1)\n"}}'}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "main.py", "content": "print(1)\n"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "content": "Updated main.py."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            agent._request_approval.assert_called_once()
+            self.assertEqual((agent.workspace / "main.py").read_text(), "print(1)\n")
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('"main.py"', answer)
+
+    def test_failed_write_retry_reports_unexecuted_model_reply(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Continue creating files in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._finish = Mock()
+            agent._request_approval = Mock()
+            response = "I need more details before proceeding. " + "x" * 1500
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "content": "I will make a change."}},
+                {"message": {"role": "assistant", "content": response}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            agent._request_approval.assert_not_called()
+            self.assertEqual(list(agent.workspace.iterdir()), [])
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertEqual(answer, "")
+            self.assertIn("no write tool completed", error)
+            self.assertIn("Unexecuted model reply", error)
+            self.assertIn("I need more details", error)
+            self.assertIn("truncated", error)
+            self.assertNotIn("x" * 1500, error)
+
+    def test_strict_workspace_text_tool_recovery(self) -> None:
+        tools = tools_for_mode("Coding project")
+        for text in (
+            '{"name":"read_file","parameters":{"path":"README.md"}}',
+            '{"name":"read_file","arguments":{"path":"README.md"}}',
+            '{"tool":"read_file","arguments":{"path":"README.md"}}',
+            '{"function":{"name":"read_file","arguments":{"path":"README.md"}}}',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    recover_workspace_text_tool_call(text, tools),
+                    {"function": {"name": "read_file", "arguments": {"path": "README.md"}}},
+                )
+        for text in (
+            'Example: {"name":"read_file","arguments":{"path":"README.md"}}',
+            '```json\n{"name":"read_file","arguments":{"path":"README.md"}}\n```',
+            '{"name":"read_file","arguments":{"path":"README.md"},"result":"fake"}',
+            '{"name":"read_file","arguments":{"path":"a","path":"b"}}',
+            '{"name":"read_file","arguments":{"path":1}}',
+            '{"name":"write_files","arguments":{"files":[]}}',
+            '{"name":"write_file","arguments":{"path":"a"}}',
+            '{"name":"run_command","arguments":{"command":"true","extra":1}}',
+            '{"name":"remember_fact","arguments":{"fact":"something"}}',
+            '{"name":"read_file","arguments":{"path":"README.md"}} {}',
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(recover_workspace_text_tool_call(text, tools))
+        self.assertIsNone(recover_workspace_text_tool_call(
+            '{"name":"run_command","arguments":{"command":"true"}}',
+            tools_for_mode("Workspace files"),
+        ))
+
+    def test_workspace_test_command_finds_scripts_and_runs_them(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertIsNone(workspace_test_command(root))
+            (root / ".venv" / "lib").mkdir(parents=True)
+            (root / ".venv" / "lib" / "test_ignored.py").write_text("", encoding="utf-8")
+            (root / "pkg").mkdir()
+            (root / "pkg" / "test_a.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    def test_x(self):\n        self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            (root / "helper.py").write_text("", encoding="utf-8")
+            self.assertEqual(find_test_scripts(root), ["pkg/test_a.py"])
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            command = workspace_test_command(root)
+            self.assertIsNotNone(command)
+            failed = subprocess.run(
+                ["/bin/bash", "-c", command], cwd=root, capture_output=True, text=True
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            (root / "pkg" / "test_a.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    def test_x(self):\n        self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+            passed = subprocess.run(
+                ["/bin/bash", "-c", command], cwd=root, capture_output=True, text=True
+            )
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+
+    def test_python_syntax_report_checks_written_files(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "bad.py").write_text("def f(:\n", encoding="utf-8")
+            (root / "notes.md").write_text("# hi\n", encoding="utf-8")
+            report = python_syntax_report(root, ["ok.py", "bad.py", "notes.md", "../x.py"])
+        self.assertEqual(report[0], "- ok.py: syntax OK")
+        self.assertIn("bad.py: SYNTAX ERROR line 1", report[1])
+        self.assertEqual(len(report), 3)
+        self.assertIn("could not be checked", report[2])
+
+    def test_read_only_text_tool_calls_recover_after_prose(self) -> None:
+        tools = tools_for_mode("Coding project")
+        text = (
+            "First, let's inspect the files.\n\n"
+            '{"name": "read_file", "parameters": {"path":"README.md"}}\n'
+            '{"name": "read_file", "parameters": {"path":"main.py"}}'
+        )
+        calls = recover_read_only_text_tool_calls(text, tools)
+        self.assertEqual(
+            [c["function"]["arguments"]["path"] for c in calls],
+            ["README.md", "main.py"],
+        )
+        plan = (
+            "Plan:\n" + '{"name":"list_files","parameters":{"path":"."}}\n'
+            "Then edit:\n"
+            '{"name":"write_file","parameters":{"path":"main.py","content":"..."}}\n'
+            '{"name":"read_file","parameters":{"path":"later.py"}}'
+        )
+        self.assertEqual(
+            [c["function"]["name"] for c in recover_read_only_text_tool_calls(plan, tools)],
+            ["list_files"],
+        )
+        self.assertEqual(
+            recover_read_only_text_tool_calls(
+                '{"name":"run_command","arguments":{"command":"true"}}', tools
+            ),
+            [],
+        )
+
+    def test_raw_newline_recovery_rejects_ambiguous_or_non_write_calls(self) -> None:
+        tools = tools_for_mode("Coding project")
+        for text in (
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\n","content":"y"}}',
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\n","extra":1}}',
+            '{"name":"write_file","arguments":{"path":"a\n.py","content":"x\n"}}',
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\t\n"}}',
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\n"}} trailing',
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\n"}} {}',
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\n" ',
+            '{"name":"run_command","arguments":{"command":"echo x\necho y"}}',
+            '{"name":"write_files","arguments":{"files":[{"path":"a.py","content":"x\n"}]}}',
+            '{"name":"write_file","arguments":{"path":"a.py","content":"x\n" "bad"}}',
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(recover_workspace_text_tool_call(text, tools))
+        raw_write = '{"name":"write_file","arguments":{"path":"a.py","content":"x\ny"}}'
+        self.assertIsNone(recover_workspace_text_tool_call(raw_write, []))
+        self.assertEqual(
+            recover_workspace_text_tool_call(raw_write, tools)["function"]["arguments"]["content"],
+            "x\ny",
+        )
+        mixed = '{"name":"write_file","arguments":{"path":"a.py","content":"print(1)\r\nprint(\\"a\\\\nb\\")\n"}}'
+        self.assertEqual(
+            recover_workspace_text_tool_call(mixed, tools)["function"]["arguments"]["content"],
+            'print(1)\r\nprint("a\\nb")\n',
+        )
+
+    def test_recovered_newline_write_still_enforces_workspace_boundary(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Continue creating files in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock()
+            malformed = '{"name":"write_file","arguments":{"path":"../outside.py","content":"print(1)\n"}}'
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "content": malformed}},
+                {"message": {"role": "assistant", "content": malformed}},
+                {"message": {"role": "assistant", "content": "I cannot proceed."}},
+                {"message": {"role": "assistant", "content": "I cannot proceed."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            agent._request_approval.assert_not_called()
+            self.assertEqual(list(agent.workspace.iterdir()), [])
+            tool_messages = [m["content"] for m in agent.messages if m.get("role") == "tool"]
+            self.assertIn("Action blocked:", tool_messages[0])
+            self.assertIn("inside the selected workspace", tool_messages[0])
+
+    def test_workspace_recovery_requires_approval_and_never_creates_parent_on_denial(self) -> None:
+        for approved in (False, True):
+            with self.subTest(approved=approved), TemporaryDirectory() as folder:
+                agent = DesktopAgent.__new__(DesktopAgent)
+                agent.workspace = Path(folder)
+                agent.messages = [
+                    {"role": "system", "content": "System prompt."},
+                    {"role": "user", "content": "Create a game file in the workspace."},
+                ]
+                agent.root = Mock()
+                agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+                agent._append = Mock()
+                agent._finish = Mock()
+                agent._track_step = Mock()
+                agent.screen_observed = False
+                agent._request_approval = Mock(return_value=approved)
+                json_call = '{"name":"write_file","arguments":{"path":"game/index.html","content":"game"}}'
+                agent._chat = Mock(side_effect=[
+                    {"message": {"role": "assistant", "content": json_call}},
+                    {"message": {"role": "assistant", "content": json_call}},
+                    {"message": {"role": "assistant", "content": "Game created."}},
+                ])
+
+                agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+                agent._request_approval.assert_called_once()
+                agent._append.assert_called_once()
+                game = agent.workspace / "game/index.html"
+                if approved:
+                    self.assertEqual(game.read_text(), "game")
+                    answer, error = agent._finish.call_args.args[:2]
+                    self.assertIsNone(error)
+                    self.assertIn('"game/index.html"', answer)
+                else:
+                    self.assertFalse(game.parent.exists())
+                    self.assertIn("denied", agent._finish.call_args.args[0])
+
+    def test_ambiguous_tool_text_does_not_execute_after_previous_write(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game file in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            ambiguous = 'Example: {"name":"run_command","arguments":{"command":"false"}}'
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "game.txt", "content": "saved"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "content": ambiguous}},
+                {"message": {"role": "assistant", "content": ambiguous}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            self.assertEqual((agent.workspace / "game.txt").read_text(), "saved")
+            agent._request_approval.assert_called_once()
+            error = agent._finish.call_args.args[1]
+            self.assertIn("No tool was run from that response", error)
+            self.assertIn("earlier approved actions may have completed", error)
+
+    def test_json_example_is_not_executed_without_workspace_file_request(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Show me a JSON tool call example."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._finish = Mock()
+            agent._request_approval = Mock()
+            example = '{"name":"write_file","arguments":{"path":"example.txt","content":"example"}}'
+            agent._chat = Mock(return_value={"message": {"role": "assistant", "content": example}})
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+            agent._request_approval.assert_not_called()
+            self.assertEqual(list(agent.workspace.iterdir()), [])
+            self.assertIn("No tool was run from that response", agent._finish.call_args.args[1])
+
+    def test_truncated_text_response_is_not_recovered(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game file in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._finish = Mock()
+            agent._request_approval = Mock()
+            text = '{"name":"write_file","arguments":{"path":"game.txt","content":"game"}}'
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "content": text}},
+                {"message": {"role": "assistant", "content": text}, "done_reason": "length"},
+            ])
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+            agent._request_approval.assert_not_called()
+            self.assertEqual(list(agent.workspace.iterdir()), [])
+            self.assertIn("No tool was run from that response", agent._finish.call_args.args[1])
+
+    def test_native_retry_is_available_again_after_a_successful_tool_call(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game file in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            list_call = '{"name":"list_files","arguments":{"path":"."}}'
+            write_call = '{"name":"write_file","arguments":{"path":"game.txt","content":"game"}}'
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "content": list_call}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "list_files", "arguments": {"path": "."}}}
+                ]}},
+                {"message": {"role": "assistant", "content": write_call}},
+                {"message": {"role": "assistant", "content": write_call}},
+                {"message": {"role": "assistant", "content": "Game created."}},
+            ])
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+            self.assertEqual(agent._chat.call_count, 5)
+            self.assertEqual((agent.workspace / "game.txt").read_text(), "game")
+            agent._request_approval.assert_called_once()
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('"game.txt"', answer)
+
     def test_detects_desktop_action_requests_without_matching_how_to_questions(self) -> None:
         self.assertTrue(is_desktop_action_request("Close Google Chrome."))
         self.assertTrue(is_desktop_action_request("Can you click the close button?"))
@@ -3606,7 +4120,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         generic_answer = (
             "I'm ready to assist you. Please let me know what you'd like to do next."
         )
@@ -3659,7 +4173,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.screenshot_image_size = (1024, 576)
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         screenshot_data = base64.b64encode(b"\xff\xd8\xffscreen").decode("ascii")
         agent._chat = Mock(
             side_effect=[
@@ -3955,7 +4469,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             return_value={
                 "message": {
@@ -4069,9 +4583,30 @@ class ToolCallResponseTests(unittest.TestCase):
                     self.assertIsNone(images)
             agent._request_approval.assert_not_called()
 
+    def test_run_command_timeout_is_a_tool_result_and_stops_the_process(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent._request_approval = Mock(return_value=True)
+            agent._record_approved_action = Mock()
+            agent.messages = []
+            agent.screen_observed = False
+            with patch("app.COMMAND_TIMEOUT_SECONDS", 1):
+                result, images = agent._execute_tool(
+                    "run_command",
+                    {"command": "echo started; sleep 30 & sleep 30"},
+                )
+            self.assertIn("timed out after 1 seconds", result)
+            self.assertIn("started", result)
+            self.assertIsNone(images)
+
     def test_workspace_reads_and_writes_files_with_approval(self) -> None:
         with TemporaryDirectory() as folder:
             agent = DesktopAgent.__new__(DesktopAgent)
+            agent.messages = []
+            agent.last_screenshot_b64 = None
+            agent.screen_observed = False
+            agent._record_approved_action = Mock()
             agent.workspace = Path(folder)
             (agent.workspace / "subfolder").mkdir()
             agent._request_approval = Mock(return_value=True)
@@ -4093,6 +4628,10 @@ class ToolCallResponseTests(unittest.TestCase):
     def test_workspace_write_handles_directory_created_during_approval(self) -> None:
         with TemporaryDirectory() as folder:
             agent = DesktopAgent.__new__(DesktopAgent)
+            agent.messages = []
+            agent.last_screenshot_b64 = None
+            agent.screen_observed = False
+            agent._record_approved_action = Mock()
             agent.workspace = Path(folder)
 
             def approve_after_directory_created(_name, _args):
@@ -4122,6 +4661,195 @@ class ToolCallResponseTests(unittest.TestCase):
             self.assertIsNone(images)
             agent._request_approval.assert_not_called()
 
+    def test_workspace_invalid_batches_are_rejected_before_approval(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent._request_approval = Mock()
+            invalid_batches = [
+                {},
+                {"files": "not a list"},
+                {"files": [{"path": "nested/first.txt", "content": "first"}, {"path": "second.txt"}]},
+                {"files": [{"path": "file.txt", "content": None}]},
+                {"files": [{"path": "../outside.txt", "content": "x"}]},
+                {"files": [{"path": "same.txt", "content": "x"}, {"path": "./same.txt", "content": "y"}]},
+                {"files": [{"path": f"{index}.txt", "content": ""} for index in range(51)]},
+            ]
+            for arguments in invalid_batches:
+                with self.subTest(arguments=arguments):
+                    result, images = agent._execute_tool("write_files", arguments)
+                    self.assertIn("Action blocked:", result)
+                    self.assertIn("No files changed", result)
+                    self.assertIsNone(images)
+                    self.assertEqual(list(agent.workspace.iterdir()), [])
+            agent._request_approval.assert_not_called()
+
+    def test_workspace_invalid_single_writes_are_rejected_before_approval(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent._request_approval = Mock()
+            for arguments in (
+                {}, {"path": "file.txt"}, {"content": "data"},
+                {"path": "", "content": "data"}, {"path": "file.txt", "content": None},
+            ):
+                with self.subTest(arguments=arguments):
+                    result, images = agent._execute_tool("write_file", arguments)
+                    self.assertIn("Action blocked:", result)
+                    self.assertIn("No file changed", result)
+                    self.assertIsNone(images)
+                    self.assertEqual(list(agent.workspace.iterdir()), [])
+            agent._request_approval.assert_not_called()
+
+    def test_workspace_blocks_escaped_line_breaks_before_approval(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent._request_approval = Mock()
+            malformed = (
+                ("main.py", r"import game\nimport controller\n\ndef main():\n    pass"),
+                ("README.md", r"# Game\n\nDescription\n\n## Usage\nRun it"),
+            )
+            for path, content in malformed:
+                with self.subTest(path=path):
+                    result, _ = agent._execute_tool(
+                        "write_file", {"path": path, "content": content}
+                    )
+                    self.assertIn("Action blocked:", result)
+                    self.assertIn("real line breaks", result)
+                    self.assertIn("No file changed", result)
+            result, _ = agent._execute_tool("write_files", {"files": [
+                {"path": "nested/good.py", "content": "print('good')\n"},
+                {"path": "bad.py", "content": malformed[0][1]},
+            ]})
+            self.assertIn("Action blocked:", result)
+            self.assertIn("No files changed", result)
+            agent._request_approval.assert_not_called()
+            self.assertEqual(list(agent.workspace.iterdir()), [])
+
+    def test_workspace_preserves_legitimate_escaped_newlines(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = []
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            files = [
+                {"path": "valid.py", "content": 'print("one\\ntwo")\n# literal \\n in a comment\n'},
+                {"path": "README.md", "content": r"# Example `\n\n## heading\n`"},
+            ]
+            result, _ = agent._execute_tool("write_files", {"files": files})
+            self.assertTrue(result.startswith("Wrote "), result)
+            agent._request_approval.assert_called_once()
+            for entry in files:
+                self.assertEqual((agent.workspace / entry["path"]).read_text(), entry["content"])
+
+    def test_workspace_turn_retries_escaped_newlines_and_reports_actual_writes(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a Python game."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "main.py", "content": r"import sys\nprint('ready')"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "main.py", "content": "import sys\nprint('ready')\n"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "content": "The game is complete."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            results = [message["content"] for message in agent.messages if message.get("role") == "tool"]
+            self.assertIn("Action blocked:", results[0])
+            self.assertIn("real line breaks", results[0])
+            self.assertTrue(results[1].startswith("Wrote "))
+            agent._request_approval.assert_called_once()
+            self.assertEqual((agent.workspace / "main.py").read_text(), "import sys\nprint('ready')\n")
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('Files written this turn:\n- "main.py"', answer)
+            self.assertIn("do not verify", answer)
+
+    def test_coding_turn_runs_workspace_tests_and_feeds_failures_back(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            (agent.workspace / "test_logic.py").write_text(
+                "import unittest\nfrom logic import answer\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_answer(self):\n        self.assertEqual(answer(), 42)\n",
+                encoding="utf-8",
+            )
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create logic.py with answer()."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent._record_approved_action = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+
+            def write(content: str) -> dict:
+                return {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "logic.py", "content": content
+                    }}}
+                ]}}
+
+            agent._chat = Mock(side_effect=[
+                write("def answer():\n    return 1\n"),
+                {"message": {"role": "assistant", "content": "Done."}},
+                write("def answer():\n    return 42\n"),
+                {"message": {"role": "assistant", "content": "Fixed."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            feedback = [
+                m["content"] for m in agent.messages
+                if m.get("role") == "user" and "workspace tests failed" in m["content"]
+            ]
+            self.assertEqual(len(feedback), 1)
+            self.assertIn("AssertionError", feedback[0])
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn("Tests run by Green Man: passed.", answer)
+            self.assertFalse((agent.workspace / "__pycache__").exists())
+
+    def test_batch_file_contents_are_not_saved_as_action_lessons(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.memory = Mock()
+        agent.memory.record_episode.return_value = (True, "")
+        agent._learn_from_tool_outcome(
+            "write_files",
+            {"files": [{"path": "one.txt", "content": "private file contents"}]},
+            "Action blocked: invalid batch.",
+            False,
+        )
+        recorded = agent.memory.record_episode.call_args.kwargs
+        self.assertNotIn("private file contents", recorded["summary"])
+        self.assertNotIn("private file contents", recorded["lesson"])
+
     def test_workspace_turn_corrects_empty_write_batch(self) -> None:
         with TemporaryDirectory() as folder:
             agent = DesktopAgent.__new__(DesktopAgent)
@@ -4137,6 +4865,7 @@ class ToolCallResponseTests(unittest.TestCase):
             agent.root.after.side_effect = (
                 lambda _delay, callback, *args: callback(*args)
             )
+            agent._append = Mock()
             agent.cancel_event = Event()
             agent.screen_observed = False
             agent._request_approval = Mock(return_value=True)
@@ -4201,13 +4930,187 @@ class ToolCallResponseTests(unittest.TestCase):
                 ),
                 "public class TowerSpawner {}",
             )
-            self.assertEqual(completed, [("Updated TowerSpawner.cs.", None)])
+            self.assertEqual(len(completed), 1)
+            self.assertIn('"Assets/TowerSpawner.cs"', completed[0][0])
+            self.assertIsNone(completed[0][1])
+
+    def test_workspace_turn_retries_empty_batch_with_valid_batch(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent.cancel_event = Event()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._track_step = Mock()
+            agent._finish = Mock()
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": []}}}
+                ]}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": [
+                        {"path": "game/index.html", "content": "<title>Game</title>"},
+                        {"path": "game/game.js", "content": "console.log('ready');"},
+                    ]}}}
+                ]}},
+                {"message": {"role": "assistant", "content": "Created the game."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            self.assertEqual((agent.workspace / "game/index.html").read_text(), "<title>Game</title>")
+            self.assertEqual((agent.workspace / "game/game.js").read_text(), "console.log('ready');")
+            agent._request_approval.assert_called_once()
+            agent._finish.assert_called_once()
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('"game/index.html"', answer)
+            self.assertIn('"game/game.js"', answer)
+            blocked = [message for message in agent.messages if message.get("role") == "tool"][0]
+            self.assertIn("non-empty 'files' list", blocked["content"])
+
+    def test_workspace_turn_switches_to_single_writes_after_empty_batch(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": []}}}
+                ]}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "game/index.html", "content": "<title>Game</title>"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "game/README.md", "content": "# Game"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "content": "Created the game."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            first_tools = {tool["function"]["name"] for tool in agent._chat.call_args_list[0].kwargs["tools"]}
+            later_tools = {tool["function"]["name"] for tool in agent._chat.call_args_list[1].kwargs["tools"]}
+            self.assertIn("write_files", first_tools)
+            self.assertNotIn("write_files", later_tools)
+            self.assertIn("write_file", later_tools)
+            self.assertEqual(agent._request_approval.call_count, 2)
+            self.assertEqual((agent.workspace / "game/index.html").read_text(), "<title>Game</title>")
+            self.assertEqual((agent.workspace / "game/README.md").read_text(), "# Game")
+            blocked = [message for message in agent.messages if message.get("role") == "tool"][0]
+            self.assertIn("use write_file once per file", blocked["content"])
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('"game/index.html"', answer)
+            self.assertIn('"game/README.md"', answer)
+
+    def test_workspace_turn_retries_prose_with_focused_file_tools_after_empty_batch(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": []}}}
+                ]}},
+                {"message": {"role": "assistant", "content": "I will create the game."}},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "game/index.html", "content": "<title>Game</title>"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "content": "Created the game."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            retry = agent._chat.call_args_list[2].kwargs
+            names = {tool["function"]["name"] for tool in retry["tools"]}
+            self.assertIn("write_file", names)
+            self.assertNotIn("write_files", names)
+            self.assertNotIn("run_command", names)
+            self.assertEqual(retry["messages"][-1]["role"], "user")
+            self.assertIn("Call write_file for one file", retry["messages"][-1]["content"])
+            agent._request_approval.assert_called_once()
+            self.assertEqual((agent.workspace / "game/index.html").read_text(), "<title>Game</title>")
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('"game/index.html"', answer)
+
+    def test_workspace_truncated_prose_retries_with_tools_instead_of_continuing(self) -> None:
+        with TemporaryDirectory() as folder:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = Path(folder)
+            agent.messages = [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Create a game in the workspace."},
+            ]
+            agent.root = Mock()
+            agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+            agent._append = Mock()
+            agent._finish = Mock()
+            agent._track_step = Mock()
+            agent.screen_observed = False
+            agent._request_approval = Mock(return_value=True)
+            agent._chat = Mock(side_effect=[
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_files", "arguments": {"files": []}}}
+                ]}},
+                {"message": {"role": "assistant", "content": "Here is the code..."},
+                 "done_reason": "length"},
+                {"message": {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": {
+                        "path": "game.html", "content": "<title>Game</title>"
+                    }}}
+                ]}},
+                {"message": {"role": "assistant", "content": "Created the game."}},
+            ])
+
+            agent._run_turn("http://localhost:11434", "llama3.1:8b", "Coding project")
+
+            retry_tools = agent._chat.call_args_list[2].kwargs["tools"]
+            self.assertIn("write_file", {tool["function"]["name"] for tool in retry_tools})
+            self.assertEqual((agent.workspace / "game.html").read_text(), "<title>Game</title>")
+            answer, error = agent._finish.call_args.args[:2]
+            self.assertIsNone(error)
+            self.assertIn('"game.html"', answer)
 
     def test_coding_turn_can_finish_after_more_than_desktop_round_limit(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
         agent.messages = [
             {"role": "system", "content": "System prompt."},
-            {"role": "user", "content": "Fix the C# files in this project."},
+            {"role": "user", "content": "Continue a long task."},
         ]
         agent.root = Mock()
         agent.root.after.side_effect = (
@@ -4241,7 +5144,7 @@ class ToolCallResponseTests(unittest.TestCase):
                 {
                     "message": {
                         "role": "assistant",
-                        "content": "The C# files were fixed and verified.",
+                        "content": "The task is complete.",
                     }
                 },
             ]
@@ -4255,7 +5158,7 @@ class ToolCallResponseTests(unittest.TestCase):
         self.assertEqual(agent._chat.call_count, 15)
         self.assertEqual(
             completed,
-            [("The C# files were fixed and verified.", None)],
+            [("The task is complete.", None)],
         )
 
     def test_workspace_turn_stops_repeated_directory_read(self) -> None:
@@ -4269,7 +5172,7 @@ class ToolCallResponseTests(unittest.TestCase):
             agent.root = Mock()
             agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
             completed = []
-            agent._finish = lambda answer, error: completed.append((answer, error))
+            agent._finish = lambda answer, error, *args: completed.append((answer, error))
             agent._track_step = Mock()
             agent._chat = Mock(return_value={
                 "message": {"role": "assistant", "tool_calls": [
@@ -4293,7 +5196,7 @@ class ToolCallResponseTests(unittest.TestCase):
             agent.root = Mock()
             agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
             completed = []
-            agent._finish = lambda answer, error: completed.append((answer, error))
+            agent._finish = lambda answer, error, *args: completed.append((answer, error))
             agent._track_step = Mock()
             agent._chat = Mock(return_value={
                 "message": {"role": "assistant", "tool_calls": [
@@ -4315,7 +5218,7 @@ class ToolCallResponseTests(unittest.TestCase):
         agent.root = Mock()
         agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         completed = []
-        agent._finish = lambda answer, error: completed.append((answer, error))
+        agent._finish = lambda answer, error, *args: completed.append((answer, error))
         agent._chat = Mock(
             return_value={
                 "message": {
@@ -4359,23 +5262,29 @@ class DesktopSafetyTests(unittest.TestCase):
             with patch("app.read_system_status", return_value=(40, 10)), patch(
                 "app.read_cpu_counters", return_value=(800, 700)
             ):
+                refresh_patch = patch.object(DesktopAgent, "_refresh_ollama_models")
+                refresh_patch.start()
+                self.addCleanup(refresh_patch.stop)
                 agent = DesktopAgent(root)
             def cancel_callbacks() -> None:
                 for callback in root.tk.splitlist(root.tk.call("after", "info")):
                     root.after_cancel(callback)
 
             self.addCleanup(cancel_callbacks)
+            def labels(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from labels(child)
+
             status_label = next(
                 child
-                for row in root.winfo_children()
-                for child in row.winfo_children()
+                for child in labels(root)
                 if isinstance(child, tk.Label)
                 and str(child.cget("textvariable")) == str(agent.status)
             )
             metrics_label = next(
                 child
-                for row in root.winfo_children()
-                for child in row.winfo_children()
+                for child in labels(root)
                 if isinstance(child, tk.Label)
                 and str(child.cget("textvariable")) == str(agent.system_status)
             )
@@ -4567,8 +5476,148 @@ class DesktopSafetyTests(unittest.TestCase):
         agent._run_turn("http://localhost:11434", "llama3.1:8b", "Screenshot")
 
         agent._execute_tool.assert_not_called()
-        agent.root.after.assert_called_once()
-        self.assertEqual(agent.root.after.call_args.args[2:], ("", None, True))
+        calls = [
+            call for call in agent.root.after.call_args_list
+            if call.args[1] != agent._append_progress
+        ]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args[2:], ("", None, True))
+
+    def test_progress_lines_describe_each_step_without_leaking_typed_text(self) -> None:
+        from assistant_policy import describe_tool_action
+
+        self.assertEqual(describe_tool_action("read_file", {"path": "main.py"}), "Reading main.py")
+        self.assertEqual(
+            describe_tool_action("write_file", {"path": "a.py", "content": "x" * 1234}),
+            "Writing a.py (1,234 characters)",
+        )
+        self.assertEqual(
+            describe_tool_action("run_command", {"command": "pytest -q\nrm -rf x"}),
+            "Running command: pytest -q",
+        )
+        self.assertEqual(
+            describe_tool_action("type_text", {"text": "my password"}), "Typing text"
+        )
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.root = Mock()
+        agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+        agent.transcript = Mock()
+        agent.status = Mock()
+        agent._progress("Reading main.py")
+        agent.transcript.insert.assert_called_once_with("end", "• Reading main.py\n", "progress")
+        agent.status.set.assert_called_once_with("Working… Reading main.py")
+        DesktopAgent.__new__(DesktopAgent)._progress("no UI yet")
+
+    def test_stop_aborts_a_request_still_waiting_for_ollama_headers(self) -> None:
+        import http.server
+        import threading
+        import time as time_module
+
+        release = threading.Event()
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                release.wait(30)
+
+            def log_message(self, *args) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.cancel_event = Event()
+            agent.messages = [{"role": "user", "content": "hello"}]
+            agent.active_response = None
+            agent.active_response_lock = threading.Lock()
+            agent.status = Mock()
+            agent._update_send_button = Mock()
+            outcome: list[BaseException | None] = []
+
+            def run() -> None:
+                try:
+                    agent._chat_once(
+                        f"http://127.0.0.1:{server.server_address[1]}/api/chat",
+                        "m", tools=[],
+                    )
+                    outcome.append(None)
+                except BaseException as error:
+                    outcome.append(error)
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            time_module.sleep(0.5)
+            started = time_module.monotonic()
+            agent._stop_query()
+            worker.join(5)
+            elapsed = time_module.monotonic() - started
+            self.assertFalse(worker.is_alive())
+            self.assertLess(elapsed, 3)
+            self.assertIsInstance(outcome[0], QueryCancelled)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_stop_cancels_pending_approval_and_running_command(self) -> None:
+        import threading
+        import time as time_module
+
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.cancel_event = Event()
+        agent.root = Mock()
+        agent._progress = Mock()
+        dismissed = []
+        agent._dismiss_approval = lambda completed: dismissed.append(completed)
+        agent.root.after.side_effect = lambda _delay, callback, *args: (
+            callback(*args) if callback == agent._dismiss_approval else None
+        )
+        threading.Timer(0.3, agent.cancel_event.set).start()
+        started = time_module.monotonic()
+        with self.assertRaises(QueryCancelled):
+            agent._request_approval("run_command", {"command": "true"})
+        self.assertLess(time_module.monotonic() - started, 3)
+        self.assertEqual(len(dismissed), 1)
+
+        with TemporaryDirectory() as folder:
+            agent.workspace = Path(folder)
+            agent.cancel_event = Event()
+            agent._request_approval = Mock(return_value=True)
+            agent._record_approved_action = Mock()
+            agent.messages = []
+            agent.screen_observed = False
+            threading.Timer(0.5, agent.cancel_event.set).start()
+            started = time_module.monotonic()
+            with self.assertRaises(QueryCancelled):
+                agent._execute_tool("run_command", {"command": "sleep 20"})
+            self.assertLess(time_module.monotonic() - started, 3)
+
+    def test_clipboard_support_copies_from_output_and_pastes_into_input(self) -> None:
+        root = tk.Tk()
+        try:
+            agent = DesktopAgent.__new__(DesktopAgent)
+            prompt = tk.Text(root)
+            output = tk.Text(root)
+            output.insert("1.0", "Assistant reply")
+            output.config(state=tk.DISABLED)
+            prompt.pack()
+            output.pack()
+            agent._install_clipboard_support(prompt, editable=True)
+            agent._install_clipboard_support(output, editable=False)
+            output.focus_force()
+            root.update()
+            output.event_generate("<Control-a>")
+            root.update()
+            output.event_generate("<Control-c>")
+            root.update()
+            prompt.focus_force()
+            root.update()
+            prompt.event_generate("<<Paste>>")
+            root.update()
+            self.assertEqual(prompt.get("1.0", "end-1c"), "Assistant reply")
+        finally:
+            root.destroy()
 
     def test_finish_appends_elapsed_duration_after_answer(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
@@ -4847,7 +5896,7 @@ class DesktopSafetyTests(unittest.TestCase):
             "CPU - 50% utilization / GPU - 60% utilization"
         )
         agent.root.after.assert_called_once_with(
-            2000, agent._update_system_status
+            500, agent._update_system_status
         )
         self.assertEqual(agent.system_status_after, "temperature-refresh")
 
@@ -4872,7 +5921,7 @@ class DesktopSafetyTests(unittest.TestCase):
 
         agent.status.set.assert_not_called()
         self.assertIn("Elapsed Time - 01:12", agent.system_status.set.call_args.args[0])
-        agent.root.after.assert_called_once_with(2000, agent._update_system_status)
+        agent.root.after.assert_called_once_with(500, agent._update_system_status)
 
     def test_double_enter_sends_and_prevents_second_newline(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
@@ -4972,6 +6021,7 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.workspace = Path(".")
         agent.messages = [{"role": "user", "content": "old conversation"}]
         agent.system_prompt = "Custom system prompt."
+        agent.tool_mode = Mock(get=Mock(return_value="Coding project"))
         agent.screen_observed = True
         agent.transcript = Mock()
         agent._save_preferences = Mock()
@@ -4982,9 +6032,7 @@ class DesktopSafetyTests(unittest.TestCase):
 
         self.assertEqual(agent.active_model, "qwen3-vl:8b")
         self.assertEqual(agent.messages[0]["role"], "system")
-        self.assertEqual(
-            agent.messages[0]["content"], "Custom system prompt."
-        )
+        self.assertTrue(agent.messages[0]["content"].startswith("Custom system prompt."))
         self.assertFalse(agent.screen_observed)
         agent.transcript.delete.assert_called_once_with("1.0", "end")
         agent.status.set.assert_called_with("qwen3-vl:8b loaded. Ready for a new chat.")
@@ -5093,6 +6141,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_key_hold_is_approved_and_sent_to_wayland(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         agent._request_approval = Mock(return_value=True)
         agent.wayland_desktop = Mock()
         agent.cancel_event = Event()
@@ -5109,6 +6161,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_key_press_without_duration_keeps_existing_wayland_call(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         agent._request_approval = Mock(return_value=True)
         agent.wayland_desktop = Mock()
         agent._execute_tool("press_key", {"keys": "enter"})
@@ -5137,6 +6193,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_cancelled_x11_hold_releases_all_keys(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         agent._request_approval = Mock(return_value=True)
         agent.wayland_desktop = None
         agent.cancel_event = Event()
@@ -5155,6 +6215,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_close_window_requires_screenshot_and_user_approval(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         agent.screen_observed = True
         agent.screenshot_image_size = (100, 50)
         agent.screenshot_source_size = (200, 100)
@@ -5232,6 +6296,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_close_window_clicks_approved_close_control(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         agent.screen_observed = True
         agent.screenshot_image_size = (100, 50)
         agent.screenshot_source_size = (200, 100)
@@ -5288,6 +6356,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_close_named_window_requires_approval_and_activates_exact_window(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         target = Mock(
             application="Google Chrome",
             title="Example - Google Chrome",
@@ -5351,6 +6423,10 @@ class DesktopSafetyTests(unittest.TestCase):
 
     def test_launch_application_requires_approval(self) -> None:
         agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = []
+        agent.last_screenshot_b64 = None
+        agent.screen_observed = False
+        agent._record_approved_action = Mock()
         application = Mock()
         application.name = "Google Chrome"
         application.desktop_id = "google-chrome.desktop"
