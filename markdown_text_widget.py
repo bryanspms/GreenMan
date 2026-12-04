@@ -40,6 +40,7 @@ class MarkdownText(scrolledtext.ScrolledText):
         self.tag_config("header1", font=(font_family, font_size + 6, "bold"), foreground="#1a1a1a")
         self.tag_config("header2", font=(font_family, font_size + 4, "bold"), foreground="#2c2c2c")
         self.tag_config("header3", font=(font_family, font_size + 2, "bold"), foreground="#4a4a4a")
+        self.tag_config("codeblock", font="TkFixedFont", background="#f5f5f5")
         self.tag_config("blockquote", font=(font_family, font_size, "italic"), foreground="#666666")
 
     def insert_markdown(self, text: str) -> None:
@@ -62,11 +63,23 @@ class MarkdownText(scrolledtext.ScrolledText):
     def _insert_formatted(self, text: str) -> None:
         """Insert text with formatting."""
         lines = text.split('\n')
-        
+        in_code_block = False
+
         for line_idx, line in enumerate(lines):
             if line_idx > 0:
                 self.insert(tk.END, '\n')
-            
+
+            if line.lstrip().startswith('```'):
+                in_code_block = not in_code_block
+                self.insert(tk.END, line)
+                continue
+
+            # Code is shown verbatim so #, _ and * are never treated as Markdown.
+            if in_code_block:
+                if line:
+                    self.insert_with_tag(line, "codeblock")
+                continue
+
             if not line.strip():
                 continue
             

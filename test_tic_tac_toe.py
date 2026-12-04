@@ -87,21 +87,22 @@ class TicTacToeUITests(unittest.TestCase):
             agent = DesktopAgent(self.root)
             self.addCleanup(self._cancel_callbacks)
             self.assertEqual(agent.game_choice.get(), "None")
-            self.assertFalse(agent.pong_study_enabled.get())
+            self.assertEqual(agent.study_choice.get(), "None")
             self.assertEqual(
-                tuple(agent.game_selector.cget("values")), ("None", "Tic-Tac-Toe", "Pong")
+                tuple(agent.game_selector.cget("values")),
+                ("None", "Tic-Tac-Toe", "Pong", "Chess"),
             )
             agent.busy = True
             agent._update_send_button()
             self.assertEqual(str(agent.game_selector.cget("state")), "disabled")
-            self.assertEqual(str(agent.pong_study_checkbox.cget("state")), "disabled")
+            self.assertEqual(str(agent.study_selector.cget("state")), "disabled")
             agent.game_choice.set("Tic-Tac-Toe")
             agent._on_game_selected()
             self.assertIsNone(self.root.grab_current())
             agent.busy = False
             agent._update_send_button()
             self.assertEqual(str(agent.game_selector.cget("state")), "readonly")
-            self.assertEqual(str(agent.pong_study_checkbox.cget("state")), "normal")
+            self.assertEqual(str(agent.study_selector.cget("state")), "readonly")
             agent.game_selector.current(1)
             agent.game_selector.event_generate("<<ComboboxSelected>>")
             self.root.update()
@@ -166,7 +167,7 @@ class TicTacToeUITests(unittest.TestCase):
             process = Mock(pid=42)
             process.poll.return_value = None
             agent._pong_process = process
-            agent.pong_study_enabled.set(True)
+            agent.study_choice.set("Pong")
             agent.prompt.insert("1.0", "Play Pong")
             with patch("app.threading.Thread") as thread:
                 agent._send()

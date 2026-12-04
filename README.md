@@ -369,6 +369,48 @@ downloading a Vosk model and placing its extracted folder at that path.
    workspace; `.` means the workspace root. Paths outside it are blocked.
    If the model tries to read or write a directory as a file, Green Man reports
    the mistake to the model so it can list the directory or choose a file.
+   Invalid `write_files` batches are blocked before approval or file changes,
+   and the model receives the reason so it can retry with valid files.
+   Clearly malformed Python and Markdown writes with literal `\n` sequences
+   where line breaks belong are also blocked, without changing valid escapes.
+   When a turn that wrote files finishes normally, the response lists the paths
+   actually written; this receipt does not verify the project is complete or works.
+   Green Man also compile-checks any written `.py` files and reports syntax
+   results in the receipt (syntax only, not behavior). While a request is
+   running, muted "•" lines in the response area (and the status bar) say what
+   Green Man is doing: sending to the model, each tool action (file and command
+   names are shown; typed text is not), waiting for your approval, retries,
+   blocked or denied actions, command results, and test runs.
+   Right-click the input for Cut, Copy, Paste and Select all, and the response
+   area for Copy and Select all; Ctrl+A selects all in both, and Ctrl+C copies
+   selected response text.
+   **Stop** acts immediately: it closes the in-flight Ollama connection (even
+   while the model is still generating), dismisses a pending approval dialog,
+   and kills a running command.
+   In **Coding project**
+   mode, after files are written Green Man also finds `test_*.py` scripts in the
+   workspace (skipping `.venv`, `venv`, `node_modules`, `__pycache__`) and runs
+   them with the workspace `.venv` Python when present, using pytest if installed
+   and `unittest` otherwise. The run uses the normal command approval, stops at
+   30 seconds, and writes no bytecode files. If tests fail, the output is sent to the
+   model for up to two fix attempts; the final answer states whether the tests
+   passed, failed, timed out, or were not run. Code blocks in the
+   transcript are shown verbatim, so `#`, `_`, and `*` are never stripped.
+   After an empty batch, Green Man guides the model to write one file at a time;
+   each individual write requires approval. Requests to continue creating files
+   also receive this focused retry guidance when the model emits a text tool call.
+   If a native tool-call retry still returns a single standalone JSON workspace
+   tool call for a workspace file request, Green Man can recover it only if its
+   structure and arguments match an available tool. A single `write_file` call
+   can also be recovered when its content string contains unescaped line breaks,
+   provided the rest of the call is unambiguous. Other malformed calls are not
+   recovered. When a model prints a plan as text, only its leading `read_file` /
+   `list_files` calls are recovered and run; everything after the first other
+   call is discarded. The transcript reports recovery; normal workspace checks and
+   approval settings still apply. Recovery does not validate code correctness.
+   If a write retry instead returns ordinary text, the error includes a bounded
+   preview labelled as unexecuted. That preview may contain workspace content;
+   review it before sharing a transcript.
 
    On Wayland, **Screenshot** requests screen-capture access only; **Desktop
    control** also requests pointer and keyboard access.
@@ -503,9 +545,16 @@ The assistant can also use its `remember_fact` tool for stable preferences,
 project context, corrections, and repeatable workflows when those details are
 useful in future sessions. Green Man does not save raw conversation history or
 secrets automatically. Up to 40 relevant memories are selected for each
-request (within a 6,000-character cap), and the full store is kept at
+request (within a 6,000-character cap); each new fact is limited to 500
+characters. The full store is kept at
 `~/.local/share/local-green-man-assistant/memories.json` under the standard
-XDG data directory.
+XDG data directory. Retrieval combines keyword matching with local semantic
+embeddings, category, use count, and recency. Install the embedding model with
+`ollama pull nomic-embed-text:v1.5`. Green Man sends saved facts and the latest
+request to the configured local Ollama server to generate embeddings; it keeps
+the fact embeddings only in an in-memory index, rebuilt when the app restarts.
+It does not store request or conversation embeddings. If embeddings are
+unavailable, Green Man warns in the transcript and uses keyword ranking instead.
 
 To dictate, click the microphone icon to start listening, speak, then click it
 again to stop. Review or edit the recognized text before sending.
@@ -670,7 +719,7 @@ With the main window focused, these hidden shortcuts trigger animations:
 | Shortcut | Animation | Conditions |
 | --- | --- | --- |
 | **Ctrl+Shift+Z** | Start the usual blink-and-yawn sleep sequence immediately. | Animations must be enabled; Green Man must not already be sleeping, falling asleep, loading, waiting, recording, or speaking. Subsequent mouse or keyboard activity interrupts or wakes him. |
-| **Ctrl+Shift+A** | Preview the next visitor: a bee, fly, moth, butterfly, bird, woodpecker, spider, or ants. | Animations must be enabled; nothing happens while another visitor or its web is present. |
+| **Ctrl+Shift+A** | Preview the next visitor: a bee, fly, moth, butterfly, bird, owl, woodpecker, spider, or ants. | Animations must be enabled; nothing happens while another visitor or its web is present. |
 
 His eyes also show what the app is doing:
 
@@ -706,21 +755,23 @@ is not required. Piper pitch processing preserves the approximate speech speed.
 
 Untick **Green Man Animations** (beside **Read responses aloud**) to keep the face
 still and neutral: no blinking, nose twitching, glancing, sleep animation, lip
-movement, colored eyes, or occasional bee, fly, moth, butterfly, bird, woodpecker,
+movement, colored eyes, or occasional bee, fly, moth, butterfly, bird, owl, woodpecker,
 spider, or ants. The choice is saved in local preferences; it is on by default.
 The visitors appear in a random order, with each appearing once before the order
 is shuffled again.
 The same visitor can appear twice in a row across two shuffled groups.
-The bird flaps its wings and can be blue, red, yellow, black, or brown. A new
+The bird flaps its wings and can be blue, red, yellow, black, or brown. The owl is brown and more than twice the
+birds' size, with ear tufts, a pale facial disc, big yellow eyes, and broad feathered
+wings that flap slowly. A new
 visitor arrives after a random delay of one to five minutes, starting after the
 previous visit finishes. The bee, fly, moth, and butterfly occasionally perform a
-loop-de-loop; the birds do not. The woodpecker lands on the tree, pecks for
+loop-de-loop; the birds and owl do not. The woodpecker lands on the tree, pecks for
 three seconds, and flies away. The spider arrives from either side, builds a
 web, and leaves before the web falls and dissolves. A line of 20 ants travels
 up or down the tree across Green Man's face. Visitors can appear in any
 state without interrupting his activity. The bee and fly buzz during their
 flight, the moth and butterfly flutter, the flying bird gives one of five
-randomly selected tweets, the woodpecker plays a pecking sound while it
+randomly selected tweets, the flying owl hoots, the woodpecker plays a pecking sound while it
 pecks, and the ants march to a fast, high-pitched drumbeat.
 These local visitor sounds are independent of
 **Read responses aloud** and **Speech volume**, and stop when animations are
@@ -795,6 +846,7 @@ model may generate, not a requirement to use the full amount.
 | Coding project tool rounds | 40 per request | Coding tasks receive more rounds for discovery, edits, repeated verification, and a final summary. Approved file changes remain in place if the limit is reached. |
 | Ollama capability request | 15-second timeout | Used when checking model metadata and capabilities. |
 | Normal Ollama request | 180-second timeout | Used for standard chat requests. |
+| Ollama file-writing tool request | 900-second timeout | Fits a maximum-length (8,192-token) file write on slow local models. Use Stop to cancel. |
 | Ollama request with images | 360-second timeout | Gives vision requests and their tool calls more time. |
 | Shell commands | 30-second timeout; 12,000 displayed characters | Longer command output is truncated in the result. The command is not a sandbox. |
 | Key holds | 0.02-2 seconds | Used by the Desktop control `press_key` tool. |
@@ -925,12 +977,6 @@ Green Man is independently built and maintained, and developing it takes time—
 
 - Add structured evaluation logs for AI Study mode
     - Since Pong and Chess study modes already log model observations to the transcript, writing a lightweight CSV or JSON summary per session (tracking model name, average tok/s, total turns, and how often the model tries an illegal move in Chess or loses track of the ball in Pong) would let us quantitatively benchmark 4b vs. 8b—or compare a stock model against one we fine-tune ourself.   
-
-- Semantic memory retrieval
-    - Durable facts already persist across sessions and Green Man selects a small
-      relevant set for each request. A future local embedding index could improve
-      retrieval for paraphrases and closely related concepts without storing raw
-      conversation history in the prompt.
 
 [Back to TOC](#table-of-contents)
 

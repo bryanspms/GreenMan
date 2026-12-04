@@ -17,6 +17,7 @@ from face import (
     GLASSES_COLOR,
     GLASSES_WIDTH,
     NOSE_TWITCH_OFFSETS,
+    OWL_COLOR,
     RECORDING_EYE_COLOR,
     SPIDER_BUILD_SECONDS,
     SPIDER_FALL_SECONDS,
@@ -321,7 +322,7 @@ class FlyingVisitorTests(unittest.TestCase):
             self.assertEqual(after.call_args.args[1], face._start_visitor)
             face._visitor_after = None
 
-    def test_visitors_are_shuffled_in_groups_of_eight(self) -> None:
+    def test_visitors_are_shuffled_in_groups_of_nine(self) -> None:
         face = self.face
         face.root.after_cancel(face._visitor_after)
         face._visitor_after = None
@@ -334,7 +335,7 @@ class FlyingVisitorTests(unittest.TestCase):
         ), patch(
             "face.random.uniform", return_value=60.0
         ), patch.object(face.root, "after", return_value="visitor-timer") as after:
-            for _ in range(16):
+            for _ in range(18):
                 now.return_value = 0.0
                 face._start_visitor()
                 items = face.canvas.find_withtag(VISITOR_TAG)
@@ -355,10 +356,10 @@ class FlyingVisitorTests(unittest.TestCase):
             self.assertEqual(shuffle.call_count, 2)
             expected = {
                 "#e7b733", "#667078", "#8a7f6a", "#53315f", BIRD_COLORS[-1],
-                "#252525", "#45334d", "ants",
+                "#252525", "#45334d", "ants", OWL_COLOR,
             }
-            self.assertEqual(set(seen[:8]), expected)
-            self.assertEqual(set(seen[8:]), expected)
+            self.assertEqual(set(seen[:9]), expected)
+            self.assertEqual(set(seen[9:]), expected)
             face._visitor_after = None
 
     def test_ants_cross_face_in_a_line_in_both_directions(self) -> None:
@@ -805,6 +806,40 @@ class FlyingVisitorTests(unittest.TestCase):
             face.canvas.destroy()
             self.assertEqual(face._on_bird_tweet.call_count, 2)
             self.assertEqual(face._on_bird_stop.call_count, 2)
+
+    def test_owl_is_bigger_than_birds_and_hoots_once_then_stops(self) -> None:
+        face = self.face
+        face.root.after_cancel(face._visitor_after)
+        face._visitor_after = None
+        face._on_owl_hoot = Mock()
+        face._on_owl_stop = Mock()
+        face._on_bird_tweet = Mock()
+        widths = {}
+        with patch("face.time.monotonic", return_value=0.0) as now, patch(
+            "face.random.choice", side_effect=lambda choices: choices[-1]
+        ), patch.object(
+            face.root, "after", return_value="visitor-timer"
+        ) as after, patch.object(face.root, "after_cancel"):
+            for visitor in ("bird", "owl"):
+                now.return_value = 0.0
+                face._visitor_choices = [visitor]
+                face._start_visitor()
+                tick = after.call_args.args[1]
+                now.return_value = 0.4
+                tick()
+                if visitor == "owl":
+                    face._on_owl_hoot.assert_not_called()
+                now.return_value = 2.0
+                tick()
+                tick()
+                x0, _, x1, _ = face.canvas.bbox(VISITOR_TAG)
+                widths[visitor] = x1 - x0
+                now.return_value = VISITOR_FLIGHT_SECONDS
+                tick()
+            self.assertGreater(widths["owl"], 2 * widths["bird"])
+            face._on_owl_hoot.assert_called_once_with()
+            face._on_owl_stop.assert_called_once_with()
+            face._on_bird_tweet.assert_called_once_with()
 
     def test_other_visitors_do_not_tweet(self) -> None:
         face = self.face

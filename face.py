@@ -36,6 +36,12 @@ VISITOR_MAX_DELAY_MS = 300_000
 VISITOR_FRAME_MS = 50
 VISITOR_FLIGHT_SECONDS = 5.0
 BIRD_TWEET_START_SECONDS = 1.0
+OWL_HOOT_START_SECONDS = 0.5
+OWL_SIZE = 2.4
+OWL_COLOR = "#8b6b4a"
+OWL_WING_COLOR = "#6a4f35"
+OWL_FACE_COLOR = "#eadfc4"
+OWL_BELLY_COLOR = "#d8c49a"
 WOODPECKER_FLIGHT_SECONDS = 2.0
 WOODPECKER_PECK_SECONDS = 3.0
 SPIDER_TRAVEL_SECONDS = 1.5
@@ -46,7 +52,7 @@ ANT_SPACING = 6.0
 ANT_TRAVEL_SECONDS = 16.0
 VISITOR_LOOP_CHANCE = 0.25
 VISITOR_TAG = "flying_visitor"
-VISITOR_TYPES = ("bee", "fly", "moth", "butterfly", "bird", "woodpecker", "spider", "ants")
+VISITOR_TYPES = ("bee", "fly", "moth", "butterfly", "bird", "owl", "woodpecker", "spider", "ants")
 BIRD_COLORS = ("#2878d0", "#d53434", "#f0c832", "#202020", "#925d38")
 SLEEP_HAT_BY_MONTH = {
     1: "party_hat",
@@ -152,6 +158,8 @@ class GreenManFace:
         on_woodpecker_stop: Callable[[], None] | None = None,
         on_bird_tweet: Callable[[], None] | None = None,
         on_bird_stop: Callable[[], None] | None = None,
+        on_owl_hoot: Callable[[], None] | None = None,
+        on_owl_stop: Callable[[], None] | None = None,
         on_bee_buzz: Callable[[], None] | None = None,
         on_bee_stop: Callable[[], None] | None = None,
         on_flutter: Callable[[], None] | None = None,
@@ -170,6 +178,9 @@ class GreenManFace:
         self._on_bird_tweet = on_bird_tweet
         self._on_bird_stop = on_bird_stop
         self._bird_sound_active = False
+        self._on_owl_hoot = on_owl_hoot
+        self._on_owl_stop = on_owl_stop
+        self._owl_sound_active = False
         self._on_bee_buzz = on_bee_buzz
         self._on_bee_stop = on_bee_stop
         self._bee_sound_active = False
@@ -258,10 +269,12 @@ class GreenManFace:
             return
         direction = random.choice((-1, 1))
         height = random.uniform(35.0, 95.0)
-        loop = visitor != "bird" and random.random() < VISITOR_LOOP_CHANCE
+        loop = visitor not in ("bird", "owl") and random.random() < VISITOR_LOOP_CHANCE
         started = time.monotonic()
-        if visitor == "bird":
-            body_color = random.choice(BIRD_COLORS)
+        bird_like = visitor in ("bird", "owl")
+        size = OWL_SIZE if visitor == "owl" else 1.0
+        if bird_like:
+            body_color = OWL_COLOR if visitor == "owl" else random.choice(BIRD_COLORS)
             wing_colors = (body_color, body_color)
             wing_a = self.canvas.create_polygon(
                 0, 0, 0, 0, 0, 0, fill=body_color, outline="", tags=VISITOR_TAG
@@ -303,7 +316,7 @@ class GreenManFace:
             )
             if visitor == "butterfly" else ()
         )
-        if visitor == "bird":
+        if bird_like:
             tail = self.canvas.create_polygon(
                 0, 0, 0, 0, 0, 0, fill=body_color, outline="", tags=VISITOR_TAG
             )
@@ -314,9 +327,45 @@ class GreenManFace:
                 0, 0, 0, 0, 0, 0, fill="#f3a229", outline="", tags=VISITOR_TAG
             )
             eye = self.canvas.create_oval(
-                0, 0, 0, 0, fill="white", outline="", tags=VISITOR_TAG
+                0, 0, 0, 0, fill="#f7d23e" if visitor == "owl" else "white",
+                outline="", tags=VISITOR_TAG
             )
             self.canvas.itemconfigure(stripe, state=tk.HIDDEN)
+            if visitor == "owl":
+                for wing in (wing_a, wing_b):
+                    self.canvas.itemconfigure(
+                        wing, fill=OWL_WING_COLOR, outline=self.colors["text"],
+                    )
+                self.canvas.itemconfigure(tail, fill=OWL_WING_COLOR, smooth=True)
+                self.canvas.itemconfigure(beak, fill="#c9962f")
+                self.canvas.itemconfigure(eye, outline="#2b2113")
+
+                def owl_part(kind: str, **options: object) -> int:
+                    create = (
+                        self.canvas.create_polygon if kind == "polygon"
+                        else self.canvas.create_oval
+                    )
+                    return create(0, 0, 0, 0, 0, 0, tags=VISITOR_TAG, **options) \
+                        if kind == "polygon" else create(
+                            0, 0, 0, 0, tags=VISITOR_TAG, **options
+                        )
+
+                owl_tufts = (
+                    owl_part("polygon", fill=OWL_COLOR, outline=self.colors["text"]),
+                    owl_part("polygon", fill=OWL_COLOR, outline=self.colors["text"]),
+                )
+                owl_belly = owl_part("oval", fill=OWL_BELLY_COLOR, outline="")
+                owl_disc = owl_part("oval", fill=OWL_FACE_COLOR, outline="#b9a67c")
+                owl_eye2 = owl_part("oval", fill="#f7d23e", outline="#2b2113")
+                owl_pupils = (
+                    owl_part("oval", fill="#101010", outline=""),
+                    owl_part("oval", fill="#101010", outline=""),
+                )
+                for item in (
+                    *owl_tufts, head, owl_belly, owl_disc, eye, owl_eye2,
+                    *owl_pupils, beak,
+                ):
+                    self.canvas.tag_raise(item)
         elif visitor == "fly":
             fly_legs = [
                 self.canvas.create_line(
@@ -343,6 +392,7 @@ class GreenManFace:
             if not self.animations_enabled:
                 self.canvas.delete(VISITOR_TAG)
                 self._stop_bird_sound()
+                self._stop_owl_sound()
                 self._stop_bee_sound()
                 self._stop_flutter_sound()
                 self._stop_fly_sound()
@@ -351,6 +401,7 @@ class GreenManFace:
             if elapsed >= VISITOR_FLIGHT_SECONDS:
                 self.canvas.delete(VISITOR_TAG)
                 self._stop_bird_sound()
+                self._stop_owl_sound()
                 self._stop_bee_sound()
                 self._stop_flutter_sound()
                 self._stop_fly_sound()
@@ -380,13 +431,19 @@ class GreenManFace:
             ):
                 self._bird_sound_active = True
                 self._on_bird_tweet()
+            if (
+                visitor == "owl" and elapsed >= OWL_HOOT_START_SECONDS
+                and not self._owl_sound_active and self._on_owl_hoot is not None
+            ):
+                self._owl_sound_active = True
+                self._on_owl_hoot()
             progress = max(0.0, elapsed / VISITOR_FLIGHT_SECONDS)
             if loop:
                 # Pause forward travel midway while completing a closed circle.
                 travel = min(progress, 0.35) / 0.7 + max(progress - 0.65, 0.0) / 0.7
             else:
                 travel = progress
-            margin = 22.0 if visitor == "bird" else 8.0
+            margin = 22.0 * size if bird_like else 8.0
             x = -margin + (FACE_WIDTH + 2 * margin) * (
                 travel if direction > 0 else 1.0 - travel
             )
@@ -400,24 +457,69 @@ class GreenManFace:
             def place(item: int, *coordinates: float) -> None:
                 self.canvas.coords(item, *(value * FACE_SCALE for value in coordinates))
 
-            if visitor == "bird":
+            if visitor == "owl":
+                flap = math.sin(elapsed * 6)
+
+                def owl_points(*coordinates: float) -> tuple[float, ...]:
+                    return tuple(
+                        x + direction * value * size if index % 2 == 0
+                        else y + value * size
+                        for index, value in enumerate(coordinates)
+                    )
+
+                tip = -9 * flap - 7
+                place(wing_a, *owl_points(
+                    -2, -4, -9, tip - 2, -20, tip, -17, tip + 3, -19, tip + 6,
+                    -14, tip + 7, -15, tip + 11, -8, 3,
+                ))
+                place(wing_b, *owl_points(
+                    2, -4, 8, tip - 1, 17, tip + 2, 14, tip + 5, 16, tip + 8,
+                    11, tip + 9, 5, 3,
+                ))
+                place(tail, *owl_points(-7, -2, -13, -4, -14, 0, -13, 4, -7, 2))
+                place(body, x - 8 * size, y - 6 * size, x + 8 * size, y + 6 * size)
+                place(owl_belly, x - 5 * size, y - 3 * size, x + 5 * size, y + 5.5 * size)
+                head_x = x + direction * 4 * size
+                head_y = y - 7 * size
+                place(head, head_x - 7 * size, head_y - 6 * size,
+                      head_x + 7 * size, head_y + 6 * size)
+                for tuft, side in zip(owl_tufts, (-1, 1)):
+                    place(tuft,
+                          head_x + side * 6.5 * size, head_y - 2 * size,
+                          head_x + side * 5.5 * size, head_y - 10 * size,
+                          head_x + side * 2 * size, head_y - 5.5 * size)
+                place(owl_disc, head_x - 6 * size, head_y - 4.5 * size,
+                      head_x + 6 * size, head_y + 5.5 * size)
+                for iris, pupil, side in zip((eye, owl_eye2), owl_pupils, (-1, 1)):
+                    eye_x = head_x + side * 2.8 * size
+                    place(iris, eye_x - 2.2 * size, head_y - 2.8 * size,
+                          eye_x + 2.2 * size, head_y + 1.6 * size)
+                    place(pupil, eye_x - 0.9 * size, head_y - 1.4 * size,
+                          eye_x + 0.9 * size, head_y + 0.6 * size)
+                place(beak,
+                      head_x - 1.1 * size, head_y + 1.2 * size,
+                      head_x + 1.1 * size, head_y + 1.2 * size,
+                      head_x, head_y + 4 * size)
+            elif bird_like:
                 flap = math.sin(elapsed * 10)
 
                 def bird_points(*coordinates: float) -> tuple[float, ...]:
                     return tuple(
-                        x + direction * value if index % 2 == 0 else y + value
+                        x + direction * value * size if index % 2 == 0
+                        else y + value * size
                         for index, value in enumerate(coordinates)
                     )
 
                 place(wing_a, *bird_points(-5, 0, -13, -5 - 9 * flap, 2, -3))
                 place(wing_b, *bird_points(0, 0, 5, -6 - 9 * flap, 7, 0))
-                place(body, x - 10, y - 5, x + 10, y + 5)
+                place(body, x - 10 * size, y - 5 * size, x + 10 * size, y + 5 * size)
                 place(tail, *bird_points(-8, -2, -18, -6, -15, 3))
-                place(head, x + direction * 7 - 4, y - 7,
-                      x + direction * 7 + 4, y + 1)
+                head_x = x + direction * 7 * size
+                place(head, head_x - 4 * size, y - 7 * size,
+                      head_x + 4 * size, y + 1 * size)
                 place(beak, *bird_points(10, -5, 15, -3, 10, -1))
-                place(eye, x + direction * 8 - 1, y - 5,
-                      x + direction * 8 + 1, y - 3)
+                eye_x = x + direction * 8 * size
+                place(eye, eye_x - size, y - 5 * size, eye_x + size, y - 3 * size)
             elif visitor == "butterfly":
                 place(wing_a, x - 7, y - wing_height - 2, x, y + 3)
                 place(wing_b, x, y - wing_height - 2, x + 7, y + 3)
@@ -783,6 +885,12 @@ class GreenManFace:
             if self._on_bird_stop is not None:
                 self._on_bird_stop()
 
+    def _stop_owl_sound(self) -> None:
+        if getattr(self, "_owl_sound_active", False):
+            self._owl_sound_active = False
+            if self._on_owl_stop is not None:
+                self._on_owl_stop()
+
     def _stop_bee_sound(self) -> None:
         if getattr(self, "_bee_sound_active", False):
             self._bee_sound_active = False
@@ -814,6 +922,7 @@ class GreenManFace:
                 self._visitor_after = None
             self._stop_woodpecker_sound()
             self._stop_bird_sound()
+            self._stop_owl_sound()
             self._stop_bee_sound()
             self._stop_flutter_sound()
             self._stop_ants_sound()
@@ -904,6 +1013,7 @@ class GreenManFace:
         if not enabled:
             self._stop_woodpecker_sound()
             self._stop_bird_sound()
+            self._stop_owl_sound()
             self._stop_bee_sound()
             self._stop_flutter_sound()
             self._stop_ants_sound()

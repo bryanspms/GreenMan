@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from memory import DEFAULT_MEMORY_CATEGORY, MEMORY_CATEGORIES, PersistentMemory
@@ -315,7 +316,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write a complete UTF-8 text file under the chosen workspace folder. Parent folders are created automatically. For multi-file projects prefer write_files. Requires user approval.",
+            "description": "Write a complete UTF-8 text file under the chosen workspace folder. Content must decode to real line breaks, not literal backslash-n sequences between lines; preserve escapes inside source string literals. Parent folders are created automatically. For multi-file projects prefer write_files. Requires user approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -334,7 +335,9 @@ TOOLS = [
                 "Write multiple UTF-8 text files under the chosen workspace folder "
                 "in ONE action (one approval). Takes 'files': a list of "
                 "{path, content} objects with workspace-relative paths. Parent "
-                "folders are created automatically. Prefer this over repeated "
+                "folders are created automatically. File content must decode to "
+                "real line breaks, not literal backslash-n sequences between lines. "
+                "Prefer this over repeated "
                 "write_file calls when creating an entire project."
             ),
             "parameters": {
@@ -342,6 +345,8 @@ TOOLS = [
                 "properties": {
                     "files": {
                         "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
                         "items": {
                             "type": "object",
                             "properties": {
@@ -439,10 +444,12 @@ def load_image_context_preference(path: Path) -> int:
 IMAGE_RESPONSE_TOKENS = 4096
 TEXT_RESPONSE_TOKENS = 4096
 TOOL_CALL_RESPONSE_TOKENS = 2048
+FILE_TOOL_CALL_RESPONSE_TOKENS = 8192
 IMAGE_TOOL_CALL_RESPONSE_TOKENS = 1024
 MAX_RESPONSE_CONTINUATIONS = 2
 MAX_SCREENSHOT_DIMENSION = 1024
 OLLAMA_REQUEST_TIMEOUT_SECONDS = 180
+OLLAMA_FILE_TOOL_TIMEOUT_SECONDS = 900
 OLLAMA_IMAGE_TOOL_TIMEOUT_SECONDS = 360
 OLLAMA_CAPABILITY_TIMEOUT_SECONDS = 15
 DOUBLE_ENTER_INTERVAL = 1.0
@@ -513,6 +520,7 @@ THEME_COLORS = {
 }
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_TOOL_ROUNDS = 14
+MAX_CODING_TOOL_ROUNDS = 40
 QWEN_VL_MODELS = frozenset(
     {
         "qwen3-vl:4b-instruct",
@@ -577,10 +585,15 @@ def inject_persistent_memory(
     base_prompt: str,
     memory: PersistentMemory | None,
     query: str = "",
+    *,
+    embed: Callable[[list[str]], list[list[float]]] | None = None,
+    embedding_cache_key: str = "",
 ) -> str:
     if memory is None:
         return base_prompt
-    memory_block = memory.format_for_prompt(query)
+    memory_block = memory.format_for_prompt(
+        query, embed=embed, embedding_cache_key=embedding_cache_key
+    )
     if not memory_block:
         return base_prompt
     return f"{base_prompt}\n\n{memory_block}"
@@ -723,3 +736,45 @@ def compact_desktop_messages(
             compacted.append(prior_assistant)
     compacted.append(request)
     return compacted
+
+
+def describe_tool_action(name: str, arguments: dict) -> str:
+    """Return a short, privacy-safe description of a tool action for progress lines."""
+    def text(key: str, limit: int = 120) -> str:
+        value = str(arguments.get(key, "")).strip().splitlines()
+        first = value[0] if value else ""
+        return first if len(first) <= limit else first[: limit - 1] + "…"
+
+    if name == "list_files":
+        return f"Listing files in {text('path') or '.'}"
+    if name == "read_file":
+        return f"Reading {text('path')}"
+    if name == "view_image":
+        return f"Viewing image {text('path')}"
+    if name == "write_file":
+        content = arguments.get("content")
+        size = f" ({len(content):,} characters)" if isinstance(content, str) else ""
+        return f"Writing {text('path')}{size}"
+    if name == "write_files":
+        files = arguments.get("files")
+        if isinstance(files, list):
+            paths = [str(item.get("path", "")) for item in files if isinstance(item, dict)]
+            return f"Writing {len(paths)} files: " + ", ".join(paths[:5]) + (
+                "…" if len(paths) > 5 else ""
+            )
+        return "Writing files"
+    if name == "run_command":
+        return f"Running command: {text('command')}"
+    if name == "take_screenshot":
+        return "Taking a screenshot"
+    if name == "type_text":
+        return "Typing text"
+    if name == "press_key":
+        return f"Pressing {text('key')}" if arguments.get("key") else "Pressing a key"
+    if name == "click":
+        return "Clicking on the screen"
+    if name == "launch_application":
+        return f"Launching {text('name') or text('application') or 'an application'}"
+    if name in {"activate_window", "focus_window", "close_named_window"}:
+        return f"{name.replace('_', ' ').capitalize()}: {text('title_or_app') or text('title')}"
+    return f"Running {name.replace('_', ' ')}"

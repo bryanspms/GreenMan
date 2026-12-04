@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -11,6 +12,65 @@ from urllib.request import urlopen as stdlib_urlopen
 
 OLLAMA_CAPABILITY_TIMEOUT_SECONDS = 15
 OLLAMA_REQUEST_TIMEOUT_SECONDS = 180
+OLLAMA_EMBEDDING_MODEL = "nomic-embed-text:v1.5"
+
+
+class OllamaEmbeddingError(RuntimeError):
+    """Ollama could not provide valid embeddings."""
+
+
+def embed_ollama_texts(
+    configured_url: str,
+    texts: list[str],
+    *,
+    open_url: Callable[..., Any] = stdlib_urlopen,
+) -> list[list[float]]:
+    api_url = local_ollama_url(configured_url) + "/api/embed"
+    payload = json.dumps(
+        {"model": OLLAMA_EMBEDDING_MODEL, "input": texts, "truncate": False}
+    ).encode("utf-8")
+    request = Request(api_url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with open_url(request, timeout=OLLAMA_REQUEST_TIMEOUT_SECONDS) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        detail = error.read(1000).decode("utf-8", errors="replace").strip()
+        raise OllamaEmbeddingError(
+            f"Ollama returned HTTP {error.code} for memory embeddings"
+            + (f": {detail}" if detail else ".")
+        ) from error
+    except (URLError, TimeoutError, OSError) as error:
+        raise OllamaEmbeddingError(f"Could not generate memory embeddings: {error}") from error
+    except (UnicodeDecodeError, ValueError) as error:
+        raise OllamaEmbeddingError("Ollama returned invalid JSON for memory embeddings.") from error
+    embeddings = result.get("embeddings") if isinstance(result, dict) else None
+    if not isinstance(embeddings, list) or len(embeddings) != len(texts):
+        raise OllamaEmbeddingError("Ollama returned an unexpected number of memory embeddings.")
+    vectors: list[list[float]] = []
+    for vector in embeddings:
+        if (
+            not isinstance(vector, list)
+            or not vector
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                for value in vector
+            )
+        ):
+            raise OllamaEmbeddingError("Ollama returned an invalid memory embedding.")
+        try:
+            values = [float(value) for value in vector]
+        except OverflowError as error:
+            raise OllamaEmbeddingError("Ollama returned an invalid memory embedding.") from error
+        if not all(math.isfinite(value) for value in values):
+            raise OllamaEmbeddingError("Ollama returned an invalid memory embedding.")
+        norm = math.hypot(*values)
+        if not math.isfinite(norm) or norm == 0:
+            raise OllamaEmbeddingError("Ollama returned an invalid memory embedding.")
+        vectors.append([value / norm for value in values])
+    if vectors and any(len(vector) != len(vectors[0]) for vector in vectors):
+        raise OllamaEmbeddingError("Ollama returned inconsistent memory embedding dimensions.")
+    return vectors
 
 
 def local_ollama_url(url: str) -> str:

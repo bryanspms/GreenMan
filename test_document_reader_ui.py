@@ -1,4 +1,5 @@
 import json
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -115,8 +116,10 @@ class DocumentReaderNavigationTests(unittest.TestCase):
     def test_scheduled_playback_progresses_after_speech_finishes(self) -> None:
         self.reader._start_reading()
         self.reader.current_cancel_event.set()
-        self.root.after(150, self.root.quit)
-        self.root.mainloop()
+        deadline = time.monotonic() + 3.0
+        while self.speech.speak_async.call_count < 2 and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
         self.assertEqual(self.reader.reading_session.current_index, 1)
         self.assertEqual(self.speech.speak_async.call_count, 2)
 
