@@ -2,7 +2,7 @@
 
 |                         |                                |
 |-------------------------|--------------------------------|
-|<img src="assets/greenMan.png" alt="Green Man" width="600">|Green Man is a local Linux desktop assistant that connects to a local Ollama server and helps you interact with your desktop, files, and applications through a simple graphical interface. It is designed for privacy-conscious, local-first workflows. Built-in file tools are scoped to a selected workspace. Desktop input and window actions, file writes, and shell commands require approval; desktop approvals can optionally be remembered until the app closes. |
+|<img src="assets/greenMan.png" alt="Green Man" width="600">|Green Man is a local Linux desktop assistant that connects to a local Ollama server and helps you interact with your desktop, files, and applications through a simple graphical interface. It is designed for privacy-conscious, local-first workflows. Built-in file tools are scoped to a selected workspace. Desktop input and window actions require approval, as do shell commands that are not plain file operations inside the workspace; file writes and simple file commands that stay inside the workspace run without prompts. Approvals can optionally be remembered until the app closes. |
 
 ## <span style="color: #2f6b3f;">Table of Contents</span>
 
@@ -36,9 +36,9 @@
 - Local chat with Ollama
 - Screenshot capture for desktop inspection
 - User-approved desktop control for clicks and typing
-- Workspace-scoped file tools, plus user-selected image attachments
+- Workspace-scoped file tools, plus user-selected file attachments
 - Read, write, and inspect files within a chosen folder
-- Run shell commands with explicit approval
+- Run shell commands with approval (simple file commands confined to the workspace, such as `mkdir`, are automatic)
 - Optional spoken assistant responses with Markdown formatting support and saved volume, speed, and voice-pitch settings
 - Markdown-formatted response text with bold, italic, code, headings, and blockquotes
 - Collapsible Document Reader section for efficient screen space management
@@ -352,7 +352,8 @@ downloading a Vosk model and placing its extracted folder at that path.
 
 ## <span style="color: #2f6b3f;">Usage</span>
 
-1. Choose a workspace folder.
+1. Choose a workspace folder. The chooser opens in the last selected workspace
+   when it is still available, or in your home folder otherwise.
 2. Select an assistant mode from the **Assistant mode** dropdown:
    - Questions only
    - Screenshot
@@ -369,6 +370,18 @@ downloading a Vosk model and placing its extracted folder at that path.
    workspace; `.` means the workspace root. Paths outside it are blocked.
    If the model tries to read or write a directory as a file, Green Man reports
    the mistake to the model so it can list the directory or choose a file.
+
+   **Workspace approvals:** `write_file` and `write_files` run without a prompt
+   because every path is resolved and must stay inside the workspace (symlinks
+   that lead outside are rejected). A shell command runs without a prompt only
+   when it is a single `mkdir`, `touch`, `cp`, `mv`, `rm`, `rmdir`, `ls`, `cat`,
+   or `pwd` whose every path resolves inside the workspace, with no pipes,
+   redirects, `&&`, `;`, variables, wildcards, or `--option=value` flags, and
+   `rm`, `rmdir`, and `mv` never target the workspace root itself. Everything
+   else, including interpreters, installers, network tools, and any path
+   outside the workspace, still shows the approval dialog. Desktop actions are
+   unchanged.
+
    Invalid `write_files` batches are blocked before approval or file changes,
    and the model receives the reason so it can retry with valid files.
    Clearly malformed Python and Markdown writes with literal `\n` sequences
@@ -411,6 +424,12 @@ downloading a Vosk model and placing its extracted folder at that path.
    If a write retry instead returns ordinary text, the error includes a bounded
    preview labelled as unexecuted. That preview may contain workspace content;
    review it before sharing a transcript.
+   If the model lists, reads, or views a file or folder that does not exist,
+   Green Man returns a "Not found" result so the model can list the parent folder
+   or create the file, instead of ending the request with an error.
+
+   Every transcript entry, including live progress lines, begins with the local
+   time in 24-hour `[HH:MM:SS]` format, so you can see how long each step took.
 
    On Wayland, **Screenshot** requests screen-capture access only; **Desktop
    control** also requests pointer and keyboard access.
@@ -477,9 +496,41 @@ downloading a Vosk model and placing its extracted folder at that path.
          X --> Y
      ```
 
-   To ask about an image, drop one PNG, JPEG, or WebP file onto the message
-   field. The image may be outside the selected workspace; it is attached to
-   your next message and can be removed before sending.
+   Drop one file onto the message field to attach it to your next question.
+   Supported files include UTF-8 text and source files, PDF, DOCX, ODT, EPUB,
+   PNG, JPEG, and WebP. Extracted document text must fit within 20 KB; input
+   files are limited to 10 MB, and images to 25 megapixels. Scanned documents
+   without extractable text are not supported. Use **Clear attachment** to
+   remove the pending attachment.
+
+   For an editable project, choose **Coding project** and a model with
+   completion and tool calling (for example `qwen2.5-coder:7b`), then drop a
+   ZIP or TAR archive. TAR archives may be uncompressed or compressed with
+   gzip, bzip2, or xz (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`,
+   `.tar.xz`, `.txz`, and compressed TAR files named `.gz`, `.bz2`, or `.xz`).
+   After confirmation, Green Man creates a new folder named after the archive
+   in the selected workspace; it never overwrites an existing folder. Only
+   supported UTF-8 text and source files are extracted; hidden files, common
+   dependency/build folders, and other file types are skipped and counted in
+   the confirmation. Archives are limited to 500 entries and 5 MB expanded;
+   decompressed TAR containers are limited to 7 MB including headers and padding.
+   Unsafe paths, links, encrypted entries, and invalid text are rejected. The
+   project is not executed during extraction. After extraction, Green Man asks
+   whether to change the workspace to the new folder; choosing Yes updates and
+   saves the workspace, and choosing No keeps the current one (the project then
+   stays in a subfolder, and the workspace must not change before you send).
+   Clearing the attachment does not delete the extracted folder. Edits and commands follow the
+   workspace approval rules described under Workspace approvals. Check the project for sensitive information before sharing it.
+   Single UTF-8 text files compressed with gzip, bzip2, or xz can also be
+   attached as context when their original filename retains a supported text
+   extension (for example, `notes.txt.xz`).
+
+   Image attachments require a model with vision, such as `qwen3-vl:8b`.
+   Other attachments require a completion model, such as `llama3.1:8b`.
+   **Questions only** works for image and document analysis; other modes also
+   require tool support. Drops are refused if model capabilities cannot be
+   verified or do not satisfy the selected mode and file type. Set **AI study**
+   to **None** when using attachments.
 3. Choose the Ollama model.
    The dropdown lists models installed on the configured Ollama server, even
    if they are not currently loaded into memory. It refreshes at startup, when
@@ -556,6 +607,13 @@ the fact embeddings only in an in-memory index, rebuilt when the app restarts.
 It does not store request or conversation embeddings. If embeddings are
 unavailable, Green Man warns in the transcript and uses keyword ranking instead.
 
+Past tool-action logs (the `action_episode` category) are kept for reference but
+are not added to prompts, so file names from an earlier project do not pull a new
+request back to it. Durable facts and lessons are still used, and the assistant is
+told that your latest request is authoritative. Within one chat, earlier messages
+are still sent in Coding project and Workspace files modes; use **New chat** when
+switching projects.
+
 To dictate, click the microphone icon to start listening, speak, then click it
 again to stop. Review or edit the recognized text before sending.
 
@@ -594,7 +652,7 @@ Chat responses support **Markdown formatting** for better readability. The respo
 When responses are **read aloud**, Markdown formatting syntax is automatically stripped to produce clean, natural speech without reading special characters. The formatted display is preserved in the response text area while the voice hears only the plain content.
 
 You can also **collapse the Document Reader** section to save screen space by clicking the collapse button (▼) in the Document Reader header. The collapse state is remembered between sessions.
-Use the **Play game** dropdown below **Clear image** to launch **Tic-Tac-Toe**,
+Use the **Play game** dropdown below **Clear attachment** to launch **Tic-Tac-Toe**,
 **Pong**, or **Chess**; it resets to **None** after each selection. Tic-Tac-Toe opens a
 modal window: you play X against a built-in opponent, with **New game** and
 **Close** controls. Pong opens separately and requires the optional Pygame
@@ -852,7 +910,7 @@ model may generate, not a requirement to use the full amount.
 | Key holds | 0.02-2 seconds | Used by the Desktop control `press_key` tool. |
 | Wait actions | 1-30 seconds | Desktop `wait` durations are clamped to this range. |
 | Pong study key holds | 0.02-0.5 seconds | Separately enforced by the Pong study loop. |
-| Persistent memory store | 2,000 items | Old action episodes are evicted first; durable facts are retained preferentially. |
+| Persistent memory store | 2,000 items | Old action episodes are evicted first; durable facts are retained preferentially. Action episodes are never injected into prompts. |
 | Memory injected into a request | 40 items and 6,000 characters | Only relevant selected memories are included in the system context. |
 | `/memories` display | Most recent 50 items | The command reports the total stored count even when some entries are not displayed. |
 
@@ -868,6 +926,7 @@ model may generate, not a requirement to use the full amount.
 | `ollama_client.py` | Local Ollama URL validation, model discovery, loading, capability checks, and error reporting |
 | `preferences.py` | Persistent workspace, model, mode, voice, animation, and recording preferences |
 | `request_policy.py` | Tool-call detection, request classification, desktop-step tracking, and required-tool checks |
+| `file_attachments.py` | Dropped-file type detection, bounded reads, safe ZIP/TAR validation and extraction, document-text extraction, and context formatting |
 | `workspace.py` | Workspace selection, path containment, and safe path resolution |
 | `system_utils.py` | CPU/GPU status, timing/history formatting, screenshots, image preparation, and coordinate scaling |
 | `memory.py` | Thread-safe persistent facts, relevance selection, deletion, and reusable action-outcome lessons |
@@ -906,13 +965,13 @@ approval until the app closes.
 
 Green Man includes safeguards to keep operations transparent and controlled:
 
-- File tools are limited to the selected workspace. Images deliberately dropped
+- File tools are limited to the selected workspace. Files deliberately dropped
   into the message field may come from elsewhere on the computer.
 - File writes require approval
 - Desktop input, window activation/closing, and app launches require approval;
   that approval can be remembered until the app closes
 - Shell commands require approval
-- Prompts, attached images, and desktop screenshots used in a request are sent
+- Prompts, attached file contents, and desktop screenshots used in a request are sent
   to the configured Ollama instance. Green Man accepts only plain-HTTP URLs
   using `localhost`, `127.0.0.1`, or `::1`.
 - Desktop verification screenshots are also saved locally at

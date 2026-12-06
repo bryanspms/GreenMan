@@ -122,6 +122,9 @@ def recover_read_only_text_tool_calls(content: str, tools: list[dict]) -> list[d
 
 
 def is_text_tool_call(content: str) -> bool:
+    if re.search(r"<tool_call>\s*\{", content, re.IGNORECASE):
+        return True
+
     def is_tool_object(value: object) -> bool:
         return isinstance(value, dict) and (
             (

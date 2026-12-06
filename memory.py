@@ -291,6 +291,9 @@ class PersistentMemory:
             scored: list[tuple[float, int, dict]] = []
             for idx, item in enumerate(self.items):
                 cat = item.get("category", DEFAULT_MEMORY_CATEGORY)
+                # Past action logs name files from earlier projects and pull new requests back to them.
+                if cat == "action_episode":
+                    continue
                 fact_tokens = _tokenize(item["fact"])
                 overlap = len(query_tokens & fact_tokens)
                 recency_bonus = (idx + 1) / max(1, total)

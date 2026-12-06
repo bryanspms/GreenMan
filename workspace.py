@@ -99,3 +99,31 @@ def workspace_test_command(root: Path) -> str | None:
 
 def is_valid_workspace(root: Path | None) -> bool:
     return root is not None and root.is_dir()
+
+
+WORKSPACE_FILE_COMMANDS = frozenset({"mkdir", "touch", "cp", "mv", "rm", "rmdir", "ls", "cat", "pwd"})
+_SHELL_SYNTAX = re.compile(r"[;&|<>$`(){}\\!~*?\[\]\n\r]")
+
+
+def command_stays_in_workspace(root: Path, command: str) -> bool:
+    """True only for a single simple file command whose every path is inside the workspace."""
+    if _SHELL_SYNTAX.search(command):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if not words or words[0] not in WORKSPACE_FILE_COMMANDS:
+        return False
+    workspace = root.resolve()
+    for word in words[1:]:
+        if word.startswith("-"):
+            if "=" in word:
+                return False
+            continue
+        target = (workspace / word).resolve()
+        if not target.is_relative_to(workspace):
+            return False
+        if target == workspace and words[0] in {"rm", "rmdir", "mv"}:
+            return False
+    return True
