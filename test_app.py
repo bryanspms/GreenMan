@@ -11,7 +11,7 @@ from tkinter import ttk
 from threading import Event, Lock
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from workspace import find_test_scripts, python_syntax_report, workspace_test_command
+from workspace import command_stays_in_workspace, find_test_scripts, python_syntax_report, workspace_test_command
 from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
@@ -19,7 +19,7 @@ from tkinterdnd2 import TkinterDnD
 
 from app import (
     DEFAULT_MODEL,
-    IMAGE_DROP_HINT,
+    ATTACHMENT_DROP_HINT,
     IMAGE_CONTEXT_OPTIONS,
     IMAGE_CONTEXT_TOKENS,
     IMAGE_RESPONSE_TOKENS,
@@ -994,6 +994,72 @@ class ModelLoadingUITests(unittest.TestCase):
 
 
 class WorkspacePathTests(unittest.TestCase):
+    def test_workspace_actions_skip_approval_only_when_contained(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = root
+            agent.remember_workspace_approvals = False
+            agent._progress = Mock()
+            agent.root = Mock()
+            agent.cancel_event = None
+            for name, args in (
+                ("write_file", {"path": "a/b.py", "content": "x"}),
+                ("run_command", {"command": "mkdir -p game/assets"}),
+                ("run_command", {"command": f"mv a.txt {root}/b.txt"}),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertTrue(agent._request_approval(name, args))
+            agent.root.after.assert_not_called()
+            for command in (
+                "mkdir ../outside", "rm -rf /", "rm -rf .", "mkdir a && rm b",
+                "cat /etc/passwd", "touch $HOME/x", "python3 app.py", "cp a --target-directory=/tmp",
+                "mkdir 'unterminated",
+            ):
+                with self.subTest(command=command):
+                    self.assertFalse(command_stays_in_workspace(root, command))
+            (root / "link").symlink_to("/tmp")
+            self.assertFalse(command_stays_in_workspace(root, "mkdir link/x"))
+
+    def test_workspace_chooser_starts_in_last_selected_folder_after_restart(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            first = root / "first"
+            second = root / "second"
+            first.mkdir()
+            second.mkdir()
+            preferences = root / "preferences.json"
+            self.assertIsNone(save_user_preferences(preferences, first, "Questions only"))
+
+            agent = DesktopAgent.__new__(DesktopAgent)
+            agent.workspace = load_user_preferences(preferences)[0]
+            agent.workspace_label = Mock()
+            agent.status = Mock()
+            agent._update_send_button = Mock()
+            agent._save_preferences = lambda: save_user_preferences(
+                preferences, agent.workspace, "Questions only"
+            )
+            with patch("app.filedialog.askdirectory", return_value=str(second)) as chooser:
+                agent._choose_workspace()
+            self.assertEqual(chooser.call_args.kwargs["initialdir"], str(first))
+            self.assertEqual(load_user_preferences(preferences)[0], second)
+
+            agent.workspace = load_user_preferences(preferences)[0]
+            with patch("app.filedialog.askdirectory", return_value="") as chooser:
+                agent._choose_workspace()
+            self.assertEqual(chooser.call_args.kwargs["initialdir"], str(second))
+            self.assertEqual(agent.workspace, second)
+
+    def test_workspace_chooser_uses_home_when_workspace_is_unavailable(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        with TemporaryDirectory() as folder:
+            for workspace in (None, Path(folder) / "missing"):
+                with self.subTest(workspace=workspace):
+                    agent.workspace = workspace
+                    with patch("app.filedialog.askdirectory", return_value="") as chooser:
+                        agent._choose_workspace()
+                    self.assertEqual(chooser.call_args.kwargs["initialdir"], str(Path.home()))
+
     def test_image_context_preference_defaults_and_round_trips(self) -> None:
         with TemporaryDirectory() as folder, patch.dict(
             "os.environ", {"GREENMAN_IMAGE_CONTEXT_TOKENS": "4096"}
@@ -3604,10 +3670,77 @@ class ToolCallResponseTests(unittest.TestCase):
         ["README.md"]
         """
         self.assertTrue(is_text_tool_call(narrated_response))
+        self.assertTrue(is_text_tool_call('<tool_call>{"name":'))
 
     def test_does_not_match_regular_json_or_text(self) -> None:
         self.assertFalse(is_text_tool_call('{"name":"Ada"}'))
         self.assertFalse(is_text_tool_call("Hello, how can I help?"))
+
+    def test_trailing_tool_marker_after_real_tool_call_is_reported(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "hello"},
+        ]
+        agent.workspace = Path(".")
+        agent.root = Mock()
+        agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+        agent._finish = Mock()
+        agent._track_step = Mock()
+        agent._execute_tool = Mock(return_value=("main.py\nREADME.md", None))
+        agent._chat = Mock(side_effect=[
+            {"message": {"role": "assistant", "tool_calls": [
+                {"function": {"name": "list_files", "arguments": {"path": "."}}}
+            ]}},
+            {"message": {"role": "assistant", "content": "Would you like help?<tool_call>"}},
+        ])
+
+        agent._run_turn("http://localhost:11434", "qwen3-coder:30b", "Coding project")
+
+        agent._execute_tool.assert_called_once_with("list_files", {"path": "."})
+        answer, error = agent._finish.call_args.args[:2]
+        self.assertIsNone(error)
+        self.assertIn("Would you like help?", answer)
+        self.assertIn("incomplete tool call", answer)
+        self.assertNotIn("<tool_call>", answer)
+        self.assertNotIn("<tool_call>", agent.messages[-1]["content"])
+
+    def test_incomplete_tagged_tool_json_is_not_executed_or_displayed(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "hello"},
+        ]
+        agent.root = Mock()
+        agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+        agent._finish = Mock()
+        agent._execute_tool = Mock()
+        agent._chat = Mock(return_value={"message": {
+            "role": "assistant", "content": '<tool_call>{"name":"run_command",'
+        }})
+
+        agent._run_turn("http://localhost:11434", "qwen3-coder:30b", "Coding project")
+
+        agent._execute_tool.assert_not_called()
+        answer, error = agent._finish.call_args.args[:2]
+        self.assertEqual(answer, "")
+        self.assertIn("tool-call markup", error)
+        self.assertNotIn("<tool_call>", error)
+
+    def test_explicit_tool_marker_question_preserves_literal_answer(self) -> None:
+        agent = DesktopAgent.__new__(DesktopAgent)
+        agent.messages = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "Explain <tool_call>"},
+        ]
+        agent.root = Mock()
+        agent.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
+        agent._finish = Mock()
+        agent._chat = Mock(return_value={"message": {
+            "role": "assistant", "content": "The marker is <tool_call>"
+        }})
+        agent._run_turn("http://localhost:11434", "test-model", "Questions only")
+        self.assertEqual(agent._finish.call_args.args[0], "The marker is <tool_call>")
 
     def test_detects_malformed_tool_json_with_raw_newlines(self) -> None:
         malformed = (
@@ -4624,6 +4757,16 @@ class ToolCallResponseTests(unittest.TestCase):
             self.assertIn("Action blocked:", result)
             self.assertIn("list_files", result)
             self.assertIsNone(images)
+            for name, path in (
+                ("list_files", "Assets/Prefabs"),
+                ("read_file", "missing.cs"),
+                ("read_file", "subfolder/example.py/child"),
+                ("view_image", "missing.png"),
+            ):
+                with self.subTest(name=name, path=path):
+                    result, images = agent._execute_tool(name, {"path": path})
+                    self.assertTrue(result.startswith("Not found:"))
+                    self.assertIsNone(images)
 
     def test_workspace_write_handles_directory_created_during_approval(self) -> None:
         with TemporaryDirectory() as folder:
@@ -5504,7 +5647,10 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.transcript = Mock()
         agent.status = Mock()
         agent._progress("Reading main.py")
-        agent.transcript.insert.assert_called_once_with("end", "• Reading main.py\n", "progress")
+        agent.transcript.insert.assert_called_once()
+        self.assertRegex(
+            agent.transcript.insert.call_args.args[1], r"^\[\d{2}:\d{2}:\d{2}\] • Reading main\.py\n$"
+        )
         agent.status.set.assert_called_once_with("Working… Reading main.py")
         DesktopAgent.__new__(DesktopAgent)._progress("no UI yet")
 
@@ -5662,7 +5808,7 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.working_indicator.pack_forget.assert_called_once_with()
         self.assertIsNone(agent.cancel_event)
         agent.working_indicator.pack_forget.assert_called_once_with()
-        agent.attachment_status.set.assert_called_once_with(IMAGE_DROP_HINT)
+        agent.attachment_status.set.assert_called_once_with(ATTACHMENT_DROP_HINT)
 
     def test_finish_resets_timer_on_success_error_and_cancellation(self) -> None:
         for error, cancelled in ((None, False), ("failed", False), (None, True)):
@@ -5796,10 +5942,11 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.url_entry = Mock()
         agent.url_entry.get.return_value = "http://127.0.0.1:11434"
         agent.active_model = "qwen3-vl:8b"
+        agent.model_capabilities = frozenset({"completion", "vision"})
         agent.tool_mode = Mock()
         agent.tool_mode.get.return_value = "Questions only"
         agent._append = Mock()
-        agent._clear_pending_image = Mock()
+        agent._clear_pending_attachment = Mock()
         agent._start_progress_animation = Mock()
         agent._refresh_system_status = Mock()
 
@@ -5825,7 +5972,7 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.workspace_button.config.assert_called_once_with(state="disabled")
         agent.voice_directory_button.config.assert_called_once_with(state="disabled")
         agent._start_progress_animation.assert_called_once_with()
-        agent._clear_pending_image.assert_called_once_with()
+        agent._clear_pending_attachment.assert_called_once_with()
         agent.attachment_status.set.assert_called_once_with("")
         thread.assert_called_once()
 
@@ -5866,7 +6013,7 @@ class DesktopSafetyTests(unittest.TestCase):
         agent.status = Mock()
         agent.pending_image = None
 
-        result = agent._on_image_drop(Mock(data="/tmp/image.png"))
+        result = agent._on_file_drop(Mock(data="/tmp/image.png"))
 
         self.assertEqual(result, "refuse")
         self.assertIsNone(agent.pending_image)

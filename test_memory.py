@@ -121,6 +121,17 @@ class PersistentMemoryTests(unittest.TestCase):
             self.assertIn("disk full", message)
             self.assertEqual(memory.items, [])
 
+    def test_prompt_excludes_past_action_episodes(self) -> None:
+        with TemporaryDirectory() as folder:
+            memory = PersistentMemory(Path(folder) / "memories.json")
+            memory.record_episode(
+                tool_name="write_file", summary="write_file(path='simon_game.py') succeeded.", outcome="success"
+            )
+            memory.add("User prefers tabs.", "preference")
+            block = memory.format_for_prompt("make a new game")
+            self.assertIn("User prefers tabs.", block)
+            self.assertNotIn("simon_game.py", block)
+
 
 if __name__ == "__main__":
     unittest.main()
