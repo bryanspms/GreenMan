@@ -843,6 +843,11 @@ filtered and repeated to match the animation. The five tweets are filtered
 excerpts from Jidanni's [huamei calls](https://commons.wikimedia.org/wiki/File:Upbeat_huamei_bird_calling.oga)
 (CC0 1.0). The bee and fly buzzes, flutter, and ant drumbeat are synthesized.
 
+#### Adding visitor animation plugins
+
+See the [visitor plugin guide](./VISITOR_PLUGINS.md) for instructions on adding
+or removing plugins, the plugin lifecycle, and a complete Firefly example.
+
 With a Piper voice, the mouth follows the loudness of the generated audio, so it
 matches the actual speech. With the **System voice** engines (`espeak-ng`,
 `espeak`, `spd-say`) the audio is not available to analyze, so the mouth moves at
