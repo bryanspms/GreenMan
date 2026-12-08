@@ -8,10 +8,41 @@ import time
 import tkinter as tk
 from collections.abc import Callable, Mapping
 from datetime import date
+from pathlib import Path
 
-FACE_WIDTH = 130
-FACE_HEIGHT = 130
-FACE_SCALE = (FACE_HEIGHT + 96) * 1.25 / FACE_HEIGHT
+from animation_plugins._shared import (
+    ANT_COUNT,
+    ANT_SPACING,
+    ANT_TRAVEL_SECONDS,
+    BIRD_COLORS,
+    BIRD_TWEET_START_SECONDS,
+    FACE_HEIGHT,
+    FACE_SCALE,
+    FACE_WIDTH,
+    OWL_BELLY_COLOR,
+    OWL_COLOR,
+    OWL_FACE_COLOR,
+    OWL_HOOT_START_SECONDS,
+    OWL_SIZE,
+    OWL_WING_COLOR,
+    SPIDER_BUILD_SECONDS,
+    SPIDER_FALL_SECONDS,
+    SPIDER_TRAVEL_SECONDS,
+    VISITOR_FLIGHT_SECONDS,
+    VISITOR_FRAME_MS,
+    VISITOR_MAX_DELAY_MS,
+    VISITOR_MIN_DELAY_MS,
+    VISITOR_TYPES,
+    VISITOR_LOOP_CHANCE,
+    WOODPECKER_FLIGHT_SECONDS,
+    WOODPECKER_PECK_SECONDS,
+)
+from visitor_plugins import (
+    VISITOR_TAG,
+    VisitorContext,
+    load_visitor_plugins,
+)
+
 MOUTH_FRAME_MS = 33
 EYE_FRAME_MS = 40
 SLEEP_IDLE_SECONDS = 60.0
@@ -31,29 +62,6 @@ WAITING_SWEEP = 4.5
 WAITING_SWEEP_TICKS = 12
 BLINK_LID_LEVELS = (0.55, 1.0, 1.0, 0.55)
 NOSE_TWITCH_OFFSETS = (0.5, 1.0, 0.5, 0.0, -0.5, -1.0, -0.5, 0.0)
-VISITOR_MIN_DELAY_MS = 60_000
-VISITOR_MAX_DELAY_MS = 300_000
-VISITOR_FRAME_MS = 50
-VISITOR_FLIGHT_SECONDS = 5.0
-BIRD_TWEET_START_SECONDS = 1.0
-OWL_HOOT_START_SECONDS = 0.5
-OWL_SIZE = 2.4
-OWL_COLOR = "#8b6b4a"
-OWL_WING_COLOR = "#6a4f35"
-OWL_FACE_COLOR = "#eadfc4"
-OWL_BELLY_COLOR = "#d8c49a"
-WOODPECKER_FLIGHT_SECONDS = 2.0
-WOODPECKER_PECK_SECONDS = 3.0
-SPIDER_TRAVEL_SECONDS = 1.5
-SPIDER_BUILD_SECONDS = 6.0
-SPIDER_FALL_SECONDS = 2.0
-ANT_COUNT = 20
-ANT_SPACING = 6.0
-ANT_TRAVEL_SECONDS = 16.0
-VISITOR_LOOP_CHANCE = 0.25
-VISITOR_TAG = "flying_visitor"
-VISITOR_TYPES = ("bee", "fly", "moth", "butterfly", "bird", "owl", "woodpecker", "spider", "ants")
-BIRD_COLORS = ("#2878d0", "#d53434", "#f0c832", "#202020", "#925d38")
 SLEEP_HAT_BY_MONTH = {
     1: "party_hat",
     4: "bunny_ears",
@@ -168,9 +176,11 @@ class GreenManFace:
         on_ants_stop: Callable[[], None] | None = None,
         on_fly_buzz: Callable[[], None] | None = None,
         on_fly_stop: Callable[[], None] | None = None,
+        visitor_plugin_dir: Path | None = None,
     ) -> None:
         self.root = root
         self.colors = colors
+        self.scale = FACE_SCALE
         self.background = background
         self._on_woodpecker_peck = on_woodpecker_peck
         self._on_woodpecker_stop = on_woodpecker_stop
@@ -220,6 +230,11 @@ class GreenManFace:
         self._eye_after: str | None = None
         self._visitor_after: str | None = None
         self._visitor_choices: list[str] = []
+        plugin_dir = visitor_plugin_dir or Path(__file__).parent / "animation_plugins"
+        self._visitor_plugins = load_visitor_plugins(plugin_dir)
+        if not self._visitor_plugins:
+            raise ValueError(f"No visitor plugins found in {plugin_dir}")
+        self._active_visitor_context: VisitorContext | None = None
         self._nose_twitch_frame = len(NOSE_TWITCH_OFFSETS)
         self._pupils: list[tuple[int, float, float]] = []
         self._brows: list[tuple[int, float, float]] = []
@@ -255,623 +270,25 @@ class GreenManFace:
         if not self.animations_enabled:
             return
         if not self._visitor_choices:
-            self._visitor_choices = list(VISITOR_TYPES)
+            self._visitor_choices = list(self._visitor_plugins)
             random.shuffle(self._visitor_choices)
         visitor = self._visitor_choices.pop()
-        if visitor == "woodpecker":
-            self._start_woodpecker()
-            return
-        if visitor == "spider":
-            self._start_spider()
-            return
-        if visitor == "ants":
-            self._start_ants()
-            return
-        direction = random.choice((-1, 1))
-        height = random.uniform(35.0, 95.0)
-        loop = visitor not in ("bird", "owl") and random.random() < VISITOR_LOOP_CHANCE
-        started = time.monotonic()
-        bird_like = visitor in ("bird", "owl")
-        size = OWL_SIZE if visitor == "owl" else 1.0
-        if bird_like:
-            body_color = OWL_COLOR if visitor == "owl" else random.choice(BIRD_COLORS)
-            wing_colors = (body_color, body_color)
-            wing_a = self.canvas.create_polygon(
-                0, 0, 0, 0, 0, 0, fill=body_color, outline="", tags=VISITOR_TAG
-            )
-            wing_b = self.canvas.create_polygon(
-                0, 0, 0, 0, 0, 0, fill=body_color, outline="", tags=VISITOR_TAG
-            )
-        else:
-            wing_colors = {
-                "bee": ("#f6e5bb", "#f6e5bb"),
-                "fly": ("#c5dae0", "#c5dae0"),
-                "moth": ("#d7d4be", "#d7d4be"),
-                "butterfly": ("#f080d0", "#69a9f5"),
-            }[visitor]
-            body_color = {
-                "bee": "#e7b733",
-                "fly": "#667078",
-                "moth": "#8a7f6a",
-                "butterfly": "#53315f",
-            }[visitor]
-            wing_a = self.canvas.create_oval(
-                0, 0, 0, 0, fill=wing_colors[0], outline="", tags=VISITOR_TAG
-            )
-            wing_b = self.canvas.create_oval(
-                0, 0, 0, 0, fill=wing_colors[1], outline="", tags=VISITOR_TAG
-            )
-        body = self.canvas.create_oval(
-            0, 0, 0, 0, fill=body_color, outline=self.colors["text"], tags=VISITOR_TAG
-        )
-        stripe = self.canvas.create_line(
-            0, 0, 0, 0, fill=self.colors["text"], width=2, tags=VISITOR_TAG
-        )
-        spots = (
-            tuple(
-                self.canvas.create_oval(
-                    0, 0, 0, 0, fill="#ffe76b", outline="", tags=VISITOR_TAG
-                )
-                for _ in range(2)
-            )
-            if visitor == "butterfly" else ()
-        )
-        if bird_like:
-            tail = self.canvas.create_polygon(
-                0, 0, 0, 0, 0, 0, fill=body_color, outline="", tags=VISITOR_TAG
-            )
-            head = self.canvas.create_oval(
-                0, 0, 0, 0, fill=body_color, outline=self.colors["text"], tags=VISITOR_TAG
-            )
-            beak = self.canvas.create_polygon(
-                0, 0, 0, 0, 0, 0, fill="#f3a229", outline="", tags=VISITOR_TAG
-            )
-            eye = self.canvas.create_oval(
-                0, 0, 0, 0, fill="#f7d23e" if visitor == "owl" else "white",
-                outline="", tags=VISITOR_TAG
-            )
-            self.canvas.itemconfigure(stripe, state=tk.HIDDEN)
-            if visitor == "owl":
-                for wing in (wing_a, wing_b):
-                    self.canvas.itemconfigure(
-                        wing, fill=OWL_WING_COLOR, outline=self.colors["text"],
-                    )
-                self.canvas.itemconfigure(tail, fill=OWL_WING_COLOR, smooth=True)
-                self.canvas.itemconfigure(beak, fill="#c9962f")
-                self.canvas.itemconfigure(eye, outline="#2b2113")
+        context: VisitorContext
 
-                def owl_part(kind: str, **options: object) -> int:
-                    create = (
-                        self.canvas.create_polygon if kind == "polygon"
-                        else self.canvas.create_oval
-                    )
-                    return create(0, 0, 0, 0, 0, 0, tags=VISITOR_TAG, **options) \
-                        if kind == "polygon" else create(
-                            0, 0, 0, 0, tags=VISITOR_TAG, **options
-                        )
+        def on_finish() -> None:
+            if self._active_visitor_context is context:
+                self._active_visitor_context = None
+            self._schedule_visitor()
 
-                owl_tufts = (
-                    owl_part("polygon", fill=OWL_COLOR, outline=self.colors["text"]),
-                    owl_part("polygon", fill=OWL_COLOR, outline=self.colors["text"]),
-                )
-                owl_belly = owl_part("oval", fill=OWL_BELLY_COLOR, outline="")
-                owl_disc = owl_part("oval", fill=OWL_FACE_COLOR, outline="#b9a67c")
-                owl_eye2 = owl_part("oval", fill="#f7d23e", outline="#2b2113")
-                owl_pupils = (
-                    owl_part("oval", fill="#101010", outline=""),
-                    owl_part("oval", fill="#101010", outline=""),
-                )
-                for item in (
-                    *owl_tufts, head, owl_belly, owl_disc, eye, owl_eye2,
-                    *owl_pupils, beak,
-                ):
-                    self.canvas.tag_raise(item)
-        elif visitor == "fly":
-            fly_legs = [
-                self.canvas.create_line(
-                    0, 0, 0, 0, fill="#29343a", width=1,
-                    tags=(VISITOR_TAG, "fly"),
-                )
-                for _ in range(3)
-            ]
-            fly_head = self.canvas.create_oval(
-                0, 0, 0, 0, fill="#38434a", outline="#29343a",
-                tags=(VISITOR_TAG, "fly", "fly_head"),
-            )
-            fly_eyes = [
-                self.canvas.create_oval(
-                    0, 0, 0, 0, fill="#b93232", outline="",
-                    tags=(VISITOR_TAG, "fly", "fly_eye"),
-                )
-                for _ in range(2)
-            ]
-        self.canvas.tag_raise(VISITOR_TAG)
-
-        def tick() -> None:
-            self._visitor_after = None
-            if not self.animations_enabled:
-                self.canvas.delete(VISITOR_TAG)
-                self._stop_bird_sound()
-                self._stop_owl_sound()
-                self._stop_bee_sound()
-                self._stop_flutter_sound()
-                self._stop_fly_sound()
-                return
-            elapsed = time.monotonic() - started
-            if elapsed >= VISITOR_FLIGHT_SECONDS:
-                self.canvas.delete(VISITOR_TAG)
-                self._stop_bird_sound()
-                self._stop_owl_sound()
-                self._stop_bee_sound()
-                self._stop_flutter_sound()
-                self._stop_fly_sound()
-                self._schedule_visitor()
-                return
-            if (
-                visitor == "bee" and not self._bee_sound_active
-                and self._on_bee_buzz is not None
-            ):
-                self._bee_sound_active = True
-                self._on_bee_buzz()
-            if (
-                visitor == "fly" and not self._fly_sound_active
-                and self._on_fly_buzz is not None
-            ):
-                self._fly_sound_active = True
-                self._on_fly_buzz()
-            if (
-                visitor in ("moth", "butterfly") and not self._flutter_sound_active
-                and self._on_flutter is not None
-            ):
-                self._flutter_sound_active = True
-                self._on_flutter()
-            if (
-                visitor == "bird" and elapsed >= BIRD_TWEET_START_SECONDS
-                and not self._bird_sound_active and self._on_bird_tweet is not None
-            ):
-                self._bird_sound_active = True
-                self._on_bird_tweet()
-            if (
-                visitor == "owl" and elapsed >= OWL_HOOT_START_SECONDS
-                and not self._owl_sound_active and self._on_owl_hoot is not None
-            ):
-                self._owl_sound_active = True
-                self._on_owl_hoot()
-            progress = max(0.0, elapsed / VISITOR_FLIGHT_SECONDS)
-            if loop:
-                # Pause forward travel midway while completing a closed circle.
-                travel = min(progress, 0.35) / 0.7 + max(progress - 0.65, 0.0) / 0.7
-            else:
-                travel = progress
-            margin = 22.0 * size if bird_like else 8.0
-            x = -margin + (FACE_WIDTH + 2 * margin) * (
-                travel if direction > 0 else 1.0 - travel
-            )
-            y = height + 6.0 * math.sin(travel * math.tau * 2)
-            if loop and 0.35 <= progress <= 0.65:
-                angle = (progress - 0.35) / 0.3 * math.tau
-                x += direction * 12.0 * math.sin(angle)
-                y -= 12.0 * (1.0 - math.cos(angle))
-            wing_height = 2.5 + 2.5 * abs(math.sin(elapsed * 24))
-
-            def place(item: int, *coordinates: float) -> None:
-                self.canvas.coords(item, *(value * FACE_SCALE for value in coordinates))
-
-            if visitor == "owl":
-                flap = math.sin(elapsed * 6)
-
-                def owl_points(*coordinates: float) -> tuple[float, ...]:
-                    return tuple(
-                        x + direction * value * size if index % 2 == 0
-                        else y + value * size
-                        for index, value in enumerate(coordinates)
-                    )
-
-                tip = -9 * flap - 7
-                place(wing_a, *owl_points(
-                    -2, -4, -9, tip - 2, -20, tip, -17, tip + 3, -19, tip + 6,
-                    -14, tip + 7, -15, tip + 11, -8, 3,
-                ))
-                place(wing_b, *owl_points(
-                    2, -4, 8, tip - 1, 17, tip + 2, 14, tip + 5, 16, tip + 8,
-                    11, tip + 9, 5, 3,
-                ))
-                place(tail, *owl_points(-7, -2, -13, -4, -14, 0, -13, 4, -7, 2))
-                place(body, x - 8 * size, y - 6 * size, x + 8 * size, y + 6 * size)
-                place(owl_belly, x - 5 * size, y - 3 * size, x + 5 * size, y + 5.5 * size)
-                head_x = x + direction * 4 * size
-                head_y = y - 7 * size
-                place(head, head_x - 7 * size, head_y - 6 * size,
-                      head_x + 7 * size, head_y + 6 * size)
-                for tuft, side in zip(owl_tufts, (-1, 1)):
-                    place(tuft,
-                          head_x + side * 6.5 * size, head_y - 2 * size,
-                          head_x + side * 5.5 * size, head_y - 10 * size,
-                          head_x + side * 2 * size, head_y - 5.5 * size)
-                place(owl_disc, head_x - 6 * size, head_y - 4.5 * size,
-                      head_x + 6 * size, head_y + 5.5 * size)
-                for iris, pupil, side in zip((eye, owl_eye2), owl_pupils, (-1, 1)):
-                    eye_x = head_x + side * 2.8 * size
-                    place(iris, eye_x - 2.2 * size, head_y - 2.8 * size,
-                          eye_x + 2.2 * size, head_y + 1.6 * size)
-                    place(pupil, eye_x - 0.9 * size, head_y - 1.4 * size,
-                          eye_x + 0.9 * size, head_y + 0.6 * size)
-                place(beak,
-                      head_x - 1.1 * size, head_y + 1.2 * size,
-                      head_x + 1.1 * size, head_y + 1.2 * size,
-                      head_x, head_y + 4 * size)
-            elif bird_like:
-                flap = math.sin(elapsed * 10)
-
-                def bird_points(*coordinates: float) -> tuple[float, ...]:
-                    return tuple(
-                        x + direction * value * size if index % 2 == 0
-                        else y + value * size
-                        for index, value in enumerate(coordinates)
-                    )
-
-                place(wing_a, *bird_points(-5, 0, -13, -5 - 9 * flap, 2, -3))
-                place(wing_b, *bird_points(0, 0, 5, -6 - 9 * flap, 7, 0))
-                place(body, x - 10 * size, y - 5 * size, x + 10 * size, y + 5 * size)
-                place(tail, *bird_points(-8, -2, -18, -6, -15, 3))
-                head_x = x + direction * 7 * size
-                place(head, head_x - 4 * size, y - 7 * size,
-                      head_x + 4 * size, y + 1 * size)
-                place(beak, *bird_points(10, -5, 15, -3, 10, -1))
-                eye_x = x + direction * 8 * size
-                place(eye, eye_x - size, y - 5 * size, eye_x + size, y - 3 * size)
-            elif visitor == "butterfly":
-                place(wing_a, x - 7, y - wing_height - 2, x, y + 3)
-                place(wing_b, x, y - wing_height - 2, x + 7, y + 3)
-                place(spots[0], x - 5, y - wing_height / 2, x - 3, y - wing_height / 2 + 2)
-                place(spots[1], x + 3, y - wing_height / 2, x + 5, y - wing_height / 2 + 2)
-                place(body, x - 1.5, y - 4, x + 1.5, y + 4)
-                place(stripe, x - 3, y - 7, x, y - 4, x + 3, y - 7)
-            else:
-                place(wing_a, x - 5, y - wing_height - 2, x, y + 1)
-                place(wing_b, x, y - wing_height - 2, x + 5, y + 1)
-                place(body, x - 4, y - 2, x + 4, y + 2)
-                place(stripe, x, y - 2, x, y + 2)
-                if visitor == "fly":
-                    for index, leg in enumerate(fly_legs):
-                        leg_x = x + (index - 1) * 2
-                        place(leg, leg_x, y + 1, leg_x - direction * 1.5, y + 4)
-                    head_x = x + direction * 3.5
-                    place(fly_head, head_x - 2, y - 2, head_x + 2, y + 2)
-                    for fly_eye, offset in zip(fly_eyes, (-0.9, 0.9)):
-                        place(fly_eye, head_x - 0.8, y + offset - 0.6,
-                              head_x + 0.8, y + offset + 0.6)
-            self._visitor_after = self.root.after(VISITOR_FRAME_MS, tick)
-
-        tick()
-
-    def _start_ants(self) -> None:
-        direction = random.choice((-1, 1))
-        path_x = random.uniform(FACE_WIDTH / 2 - 7, FACE_WIDTH / 2 + 7)
-        started = time.monotonic()
-        canvas = self.canvas
-        ants = []
-        for _ in range(ANT_COUNT):
-            legs = [
-                canvas.create_line(
-                    0, 0, 0, 0, 0, 0, fill="#b68b5c", width=1,
-                    tags=(VISITOR_TAG, "ants"),
-                )
-                for _ in range(3)
-            ]
-            # Subpixel oval outlines can leave stale pixels when Tk redraws them.
-            abdomen = canvas.create_oval(
-                0, 0, 0, 0, fill="#1d100b", outline="#b68b5c", width=1,
-                tags=(VISITOR_TAG, "ants", "ant_abdomen"),
-            )
-            thorax = canvas.create_oval(
-                0, 0, 0, 0, fill="#1d100b", outline="#b68b5c", width=1,
-                tags=(VISITOR_TAG, "ants"),
-            )
-            head = canvas.create_oval(
-                0, 0, 0, 0, fill="#1d100b", outline="#b68b5c", width=1,
-                tags=(VISITOR_TAG, "ants"),
-            )
-            antennae = canvas.create_line(
-                0, 0, 0, 0, 0, 0, fill="#b68b5c", width=1,
-                tags=(VISITOR_TAG, "ants"),
-            )
-            ants.append((legs, abdomen, thorax, head, antennae))
-        canvas.tag_raise(VISITOR_TAG)
-        margin = 6.0
-        distance = FACE_HEIGHT + 2 * margin + (ANT_COUNT - 1) * ANT_SPACING
-        start_y = -margin if direction > 0 else FACE_HEIGHT + margin
-
-        def place(item: int, *coordinates: float) -> None:
-            canvas.coords(item, *(value * FACE_SCALE for value in coordinates))
-
-        def tick() -> None:
-            self._visitor_after = None
-            if not self.animations_enabled:
-                canvas.delete(VISITOR_TAG)
-                self._stop_ants_sound()
-                return
-            elapsed = max(0.0, time.monotonic() - started)
-            if elapsed >= ANT_TRAVEL_SECONDS:
-                canvas.delete(VISITOR_TAG)
-                self._stop_ants_sound()
-                self._schedule_visitor()
-                return
-            if not self._ants_sound_active and self._on_ants_march is not None:
-                self._ants_sound_active = True
-                self._on_ants_march()
-            lead_y = start_y + direction * distance * elapsed / ANT_TRAVEL_SECONDS
-            for index, (legs, abdomen, thorax, head, antennae) in enumerate(ants):
-                y = lead_y - direction * index * ANT_SPACING
-                x = path_x + 2.5 * math.sin(y / 16)
-                stride = 0.4 * math.sin(elapsed * 16 + index * 0.8)
-                for row, leg in enumerate(legs):
-                    offset = (row - 1) * 0.7
-                    step = stride if row % 2 == 0 else -stride
-                    place(leg, x - 2.2, y + offset + step, x, y + offset,
-                          x + 2.2, y + offset - step)
-                place(abdomen, x - 1.1, y - direction * 1.1 - 0.9,
-                      x + 1.1, y - direction * 1.1 + 0.9)
-                place(thorax, x - 0.8, y - 0.7, x + 0.8, y + 0.7)
-                place(head, x - 0.7, y + direction * 1.2 - 0.65,
-                      x + 0.7, y + direction * 1.2 + 0.65)
-                place(antennae, x - 1.3, y + direction * 2.4,
-                      x, y + direction * 1.6, x + 1.3, y + direction * 2.4)
-            self._visitor_after = self.root.after(VISITOR_FRAME_MS, tick)
-
-        tick()
-
-    def _start_spider(self) -> None:
-        side = random.choice((-1, 1))
-        started = time.monotonic()
-        center_x = 28 if side < 0 else FACE_WIDTH - 28
-        center_y = 35.0
-        outside_x = -8 if side < 0 else FACE_WIDTH + 8
-        canvas = self.canvas
-        paths: list[tuple[float, float, float, float, int | None]] = []
-        angles = [index * math.tau / 8 for index in range(8)]
-
-        def web_line(x1: float, y1: float, x2: float, y2: float) -> None:
-            item = canvas.create_line(
-                0, 0, 0, 0, fill="#f3edda", width=1,
-                state=tk.HIDDEN, tags=(VISITOR_TAG, "spider_web"),
-            )
-            paths.append((x1, y1, x2, y2, item))
-
-        for angle in angles:
-            x = center_x + 16 * math.cos(angle)
-            y = center_y + 16 * math.sin(angle)
-            web_line(center_x, center_y, x, y)
-            paths.append((x, y, center_x, center_y, None))
-        for radius in (5, 10, 15):
-            for index, angle in enumerate(angles):
-                next_angle = angles[(index + 1) % len(angles)]
-                web_line(
-                    center_x + radius * math.cos(angle),
-                    center_y + radius * math.sin(angle),
-                    center_x + radius * math.cos(next_angle),
-                    center_y + radius * math.sin(next_angle),
-                )
-
-        legs = [
-            canvas.create_line(
-                0, 0, 0, 0, 0, 0, fill="#211e27", width=1.2,
-                tags=(VISITOR_TAG, "spider"),
-            )
-            for _ in range(8)
-        ]
-        body = canvas.create_oval(
-            0, 0, 0, 0, fill="#45334d", outline="#211e27",
-            tags=(VISITOR_TAG, "spider", "spider_body"),
-        )
-        head = canvas.create_oval(
-            0, 0, 0, 0, fill="#45334d", outline="#211e27",
-            tags=(VISITOR_TAG, "spider"),
-        )
-        eyes = [
-            canvas.create_oval(
-                0, 0, 0, 0, fill="#fff9ee", outline="",
-                tags=(VISITOR_TAG, "spider"),
-            )
-            for _ in range(2)
-        ]
-        canvas.tag_raise("spider")
-        departure = SPIDER_TRAVEL_SECONDS + SPIDER_BUILD_SECONDS
-        fall_start = departure + SPIDER_TRAVEL_SECONDS
-        duration = fall_start + SPIDER_FALL_SECONDS
-
-        def tick() -> None:
-            self._visitor_after = None
-            if not self.animations_enabled:
-                canvas.delete(VISITOR_TAG)
-                return
-            elapsed = max(0.0, time.monotonic() - started)
-            if elapsed >= duration:
-                canvas.delete(VISITOR_TAG)
-                self._schedule_visitor()
-                return
-            build_progress = min(
-                1.0, max(0.0, (elapsed - SPIDER_TRAVEL_SECONDS) / SPIDER_BUILD_SECONDS)
-            ) * len(paths)
-            fall_progress = (
-                (elapsed - fall_start) / SPIDER_FALL_SECONDS
-                if elapsed >= fall_start else 0.0
-            )
-            fall = fall_progress * (FACE_HEIGHT - center_y)
-            if fall_progress < 0.25:
-                stipple = ""
-            elif fall_progress < 0.5:
-                stipple = "gray75"
-            elif fall_progress < 0.75:
-                stipple = "gray50"
-            else:
-                stipple = "gray25"
-            canvas.itemconfigure("spider_web", stipple=stipple)
-            for index, (x1, y1, x2, y2, item) in enumerate(paths):
-                if item is None:
-                    continue
-                progress = min(1.0, max(0.0, build_progress - index))
-                dissolve_at = 0.3 + 0.6 * ((index * 7) % len(paths)) / (len(paths) - 1)
-                if progress == 0 or fall_progress >= dissolve_at:
-                    canvas.itemconfigure(item, state=tk.HIDDEN)
-                else:
-                    canvas.coords(
-                        item, x1 * FACE_SCALE, (y1 + fall) * FACE_SCALE,
-                        (x1 + (x2 - x1) * progress) * FACE_SCALE,
-                        (y1 + (y2 - y1) * progress + fall) * FACE_SCALE,
-                    )
-                    canvas.itemconfigure(item, state=tk.NORMAL)
-            if elapsed < SPIDER_TRAVEL_SECONDS:
-                progress = elapsed / SPIDER_TRAVEL_SECONDS
-                x = outside_x + (center_x - outside_x) * progress
-                y = center_y
-            elif elapsed < departure:
-                index = min(int(build_progress), len(paths) - 1)
-                x1, y1, x2, y2, _ = paths[index]
-                progress = build_progress - index
-                x = x1 + (x2 - x1) * progress
-                y = y1 + (y2 - y1) * progress
-            elif elapsed < fall_start:
-                progress = (elapsed - departure) / SPIDER_TRAVEL_SECONDS
-                end_x, end_y = paths[-1][2:4]
-                x = end_x + (outside_x - end_x) * progress
-                y = end_y + (center_y - end_y) * progress
-            else:
-                canvas.itemconfigure("spider", state=tk.HIDDEN)
-                self._visitor_after = self.root.after(VISITOR_FRAME_MS, tick)
-                return
-
-            stride = math.sin(elapsed * 16)
-            for index, leg in enumerate(legs):
-                sign = -1 if index < 4 else 1
-                row = index % 4
-                dy = (row - 1.5) * 1.5
-                lift = stride if row % 2 == 0 else -stride
-                canvas.coords(
-                    leg, x * FACE_SCALE, (y + dy / 2) * FACE_SCALE,
-                    (x + sign * 3.5) * FACE_SCALE, (y + dy - 1 + lift) * FACE_SCALE,
-                    (x + sign * 6) * FACE_SCALE, (y + dy + 1) * FACE_SCALE,
-                )
-            canvas.coords(body, (x - 3) * FACE_SCALE, (y - 3) * FACE_SCALE,
-                          (x + 3) * FACE_SCALE, (y + 3) * FACE_SCALE)
-            canvas.coords(head, (x - 2) * FACE_SCALE, (y - 4.5) * FACE_SCALE,
-                          (x + 2) * FACE_SCALE, (y - 1) * FACE_SCALE)
-            for eye, dx in zip(eyes, (-0.8, 0.8)):
-                canvas.coords(
-                    eye, (x + dx - 0.4) * FACE_SCALE, (y - 3.7) * FACE_SCALE,
-                    (x + dx + 0.4) * FACE_SCALE, (y - 2.9) * FACE_SCALE,
-                )
-            self._visitor_after = self.root.after(VISITOR_FRAME_MS, tick)
-
-        tick()
-
-    def _start_woodpecker(self) -> None:
-        direction = random.choice((-1, 1))
-        started = time.monotonic()
-        landing_x = 20 if direction > 0 else FACE_WIDTH - 20
-        start_x = -18 if direction > 0 else FACE_WIDTH + 18
-        end_x = FACE_WIDTH + 18 if direction > 0 else -18
-        landing_y = 20.0
-        duration = 2 * WOODPECKER_FLIGHT_SECONDS + WOODPECKER_PECK_SECONDS
-        canvas = self.canvas
-        wing_a = canvas.create_polygon(
-            0, 0, 0, 0, 0, 0, fill="#252525", outline="", tags=VISITOR_TAG
-        )
-        wing_b = canvas.create_polygon(
-            0, 0, 0, 0, 0, 0, fill="#e9e5d8", outline="", tags=VISITOR_TAG
-        )
-        body = canvas.create_oval(
-            0, 0, 0, 0, fill="#252525", outline="",
-            tags=(VISITOR_TAG, "woodpecker_body"),
-        )
-        tail = canvas.create_polygon(
-            0, 0, 0, 0, 0, 0, fill="#252525", outline="", tags=VISITOR_TAG
-        )
-        breast = canvas.create_oval(
-            0, 0, 0, 0, fill="#e9e5d8", outline="", tags=VISITOR_TAG
-        )
-        head = canvas.create_oval(
-            0, 0, 0, 0, fill="#252525", outline="",
-            tags=(VISITOR_TAG, "woodpecker_head"),
-        )
-        crest = canvas.create_polygon(
-            0, 0, 0, 0, 0, 0, fill="#d3222a", outline="", tags=VISITOR_TAG
-        )
-        beak = canvas.create_polygon(
-            0, 0, 0, 0, 0, 0, fill="#e6c785", outline="",
-            tags=(VISITOR_TAG, "woodpecker_beak"),
-        )
-        eye = canvas.create_oval(
-            0, 0, 0, 0, fill="white", outline="", tags=VISITOR_TAG
-        )
-        feet = canvas.create_line(
-            0, 0, 0, 0, fill="#e6c785", width=1.5, tags=VISITOR_TAG
-        )
-        canvas.tag_raise(VISITOR_TAG)
-
-        def tick() -> None:
-            self._visitor_after = None
-            if not self.animations_enabled:
-                canvas.delete(VISITOR_TAG)
-                self._stop_woodpecker_sound()
-                return
-            elapsed = max(0.0, time.monotonic() - started)
-            if elapsed >= duration:
-                canvas.delete(VISITOR_TAG)
-                self._stop_woodpecker_sound()
-                self._schedule_visitor()
-                return
-            flying = elapsed < WOODPECKER_FLIGHT_SECONDS or (
-                elapsed >= WOODPECKER_FLIGHT_SECONDS + WOODPECKER_PECK_SECONDS
-            )
-            if not flying and not self._woodpecker_sound_active:
-                if self._on_woodpecker_peck is not None:
-                    self._woodpecker_sound_active = True
-                    self._on_woodpecker_peck()
-            elif flying:
-                self._stop_woodpecker_sound()
-            if elapsed < WOODPECKER_FLIGHT_SECONDS:
-                progress = elapsed / WOODPECKER_FLIGHT_SECONDS
-                x = start_x + (landing_x - start_x) * progress
-            elif flying:
-                progress = (
-                    elapsed - WOODPECKER_FLIGHT_SECONDS - WOODPECKER_PECK_SECONDS
-                ) / WOODPECKER_FLIGHT_SECONDS
-                x = landing_x + (end_x - landing_x) * progress
-            else:
-                progress = 0.0
-                x = landing_x
-            y = landing_y + (2 * math.sin(progress * math.pi) if flying else 0)
-            peck = 0.0 if flying else 2.5 * (
-                1 - math.cos((elapsed - WOODPECKER_FLIGHT_SECONDS) * math.tau * 3)
-            ) / 2
-            flap = math.sin(elapsed * 10) if flying else 0.0
-
-            def place(item: int, *coordinates: float) -> None:
-                canvas.coords(item, *(value * FACE_SCALE for value in coordinates))
-
-            def points(*coordinates: float) -> tuple[float, ...]:
-                return tuple(
-                    x + direction * value if index % 2 == 0 else y + value
-                    for index, value in enumerate(coordinates)
-                )
-
-            place(wing_a, *points(-4, 0, -11, -4 - 7 * flap, 2, -3))
-            place(wing_b, *points(-4, 0, -9, -2 - 5 * flap, 0, -2))
-            place(body, x - 7, y - 4, x + 7, y + 4)
-            place(tail, *points(-6, 0, -13, 1, -12, 5))
-            place(breast, x - 2, y + 1, x + 4, y + 3.5)
-            place(head, x + direction * (5 + peck) - 3, y - 8,
-                  x + direction * (5 + peck) + 3, y - 2)
-            place(crest, *points(2 + peck, -7, 4 + peck, -10, 8 + peck, -7))
-            place(beak, *points(7 + peck, -6, 12 + peck, -5, 7 + peck, -4))
-            place(eye, x + direction * (6 + peck) - 0.6, y - 6.5,
-                  x + direction * (6 + peck) + 0.6, y - 5.3)
-            place(feet, *points(0, 3, 3, 6, 6, 4))
-            canvas.itemconfigure(feet, state=tk.HIDDEN if flying else tk.NORMAL)
-            self._visitor_after = self.root.after(VISITOR_FRAME_MS, tick)
-
-        tick()
+        context = VisitorContext(self, on_finish)
+        self._active_visitor_context = context
+        try:
+            self._visitor_plugins[visitor].start(context)
+        except Exception:
+            context.cancel()
+            if self._active_visitor_context is context:
+                self._active_visitor_context = None
+            raise
 
     def _stop_woodpecker_sound(self) -> None:
         if getattr(self, "_woodpecker_sound_active", False):
@@ -917,6 +334,10 @@ class GreenManFace:
 
     def _on_canvas_destroy(self, event: tk.Event) -> None:
         if event.widget is self.canvas:
+            active_context = getattr(self, "_active_visitor_context", None)
+            if active_context is not None:
+                active_context.cancel(remove_canvas_items=False)
+                self._active_visitor_context = None
             if self._visitor_after is not None:
                 self.root.after_cancel(self._visitor_after)
                 self._visitor_after = None
@@ -1011,6 +432,10 @@ class GreenManFace:
             self.note_activity()
         self.animations_enabled = enabled
         if not enabled:
+            active_context = getattr(self, "_active_visitor_context", None)
+            if active_context is not None:
+                active_context.cancel()
+                self._active_visitor_context = None
             self._stop_woodpecker_sound()
             self._stop_bird_sound()
             self._stop_owl_sound()

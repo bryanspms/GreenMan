@@ -34,6 +34,7 @@ from face import (
     EyeLegend,
     GreenManFace,
 )
+from visitor_plugins import VisitorPlugin
 
 COLORS = {
     "background": "#e8f1e8",
@@ -41,6 +42,13 @@ COLORS = {
     "green": "#2f6b3f",
     "green_selected": "#c8dfca",
 }
+
+
+def suppress_visitor_plugins(face: GreenManFace, *names: str):
+    return patch.dict(
+        face._visitor_plugins,
+        {name: VisitorPlugin(name, Mock()) for name in names},
+    )
 
 
 class FlyingVisitorTests(unittest.TestCase):
@@ -84,6 +92,31 @@ class FlyingVisitorTests(unittest.TestCase):
             self.assertEqual(face._last_activity, previous_activity)
             face._visitor_after = None
             face.canvas.delete(VISITOR_TAG)
+
+    def test_custom_visitor_plugin_is_cancelled_when_animations_are_disabled(self) -> None:
+        face = self.face
+        start = Mock()
+
+        def start_plugin(context) -> None:
+            start(context)
+            context.canvas.create_oval(0, 0, 2, 2, tags=context.tag)
+            context.after(25, lambda: None)
+
+        face._visitor_plugins["firefly"] = VisitorPlugin("firefly", start_plugin)
+        face._visitor_choices = ["firefly"]
+        with patch.object(face.root, "after", return_value="plugin-timer"), patch.object(
+            face.root, "after_cancel"
+        ) as after_cancel:
+            face._start_visitor()
+            self.assertEqual(len(face.canvas.find_withtag(VISITOR_TAG)), 1)
+            self.assertIsNotNone(face._active_visitor_context)
+
+            face.set_animations(False)
+
+        start.assert_called_once()
+        after_cancel.assert_any_call("plugin-timer")
+        self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
+        self.assertIsNone(face._active_visitor_context)
 
     def test_bee_buzzes_once_until_flight_finishes_or_is_disabled(self) -> None:
         face = self.face
@@ -131,7 +164,7 @@ class FlyingVisitorTests(unittest.TestCase):
         face._on_bee_buzz = Mock()
         with patch("face.time.monotonic", return_value=0.0), patch.object(
             face.root, "after", return_value="visitor-timer"
-        ), patch.object(face, "_start_woodpecker"), patch.object(face, "_start_spider"):
+        ), suppress_visitor_plugins(face, "woodpecker", "spider"):
             for visitor in ("fly", "moth", "butterfly", "bird", "woodpecker", "spider"):
                 with self.subTest(visitor=visitor):
                     face._visitor_choices = [visitor]
@@ -198,9 +231,7 @@ class FlyingVisitorTests(unittest.TestCase):
         face._on_fly_buzz = Mock()
         with patch("face.time.monotonic", return_value=0.0), patch.object(
             face.root, "after", return_value="visitor-timer"
-        ), patch.object(face, "_start_woodpecker"), patch.object(
-            face, "_start_spider"
-        ), patch.object(face, "_start_ants"):
+        ), suppress_visitor_plugins(face, "woodpecker", "spider", "ants"):
             for visitor in ("bee", "moth", "butterfly", "bird", "woodpecker", "spider", "ants"):
                 with self.subTest(visitor=visitor):
                     face._visitor_choices = [visitor]
@@ -258,7 +289,7 @@ class FlyingVisitorTests(unittest.TestCase):
         face._on_flutter = Mock()
         with patch("face.time.monotonic", return_value=0.0), patch.object(
             face.root, "after", return_value="visitor-timer"
-        ), patch.object(face, "_start_woodpecker"), patch.object(face, "_start_spider"):
+        ), suppress_visitor_plugins(face, "woodpecker", "spider"):
             for visitor in ("bee", "fly", "bird", "woodpecker", "spider"):
                 with self.subTest(visitor=visitor):
                     face._visitor_choices = [visitor]
@@ -476,7 +507,7 @@ class FlyingVisitorTests(unittest.TestCase):
         face._on_ants_march = Mock()
         with patch("face.time.monotonic", return_value=0.0), patch.object(
             face.root, "after", return_value="visitor-timer"
-        ), patch.object(face, "_start_woodpecker"), patch.object(face, "_start_spider"):
+        ), suppress_visitor_plugins(face, "woodpecker", "spider"):
             for visitor in ("bee", "fly", "moth", "butterfly", "bird", "woodpecker", "spider"):
                 with self.subTest(visitor=visitor):
                     face._visitor_choices = [visitor]
@@ -848,9 +879,7 @@ class FlyingVisitorTests(unittest.TestCase):
         face._on_bird_tweet = Mock()
         with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
             face.root, "after", return_value="visitor-timer"
-        ) as after, patch.object(face, "_start_woodpecker"), patch.object(
-            face, "_start_spider"
-        ):
+        ) as after, suppress_visitor_plugins(face, "woodpecker", "spider"):
             for visitor in ("bee", "fly", "moth", "butterfly", "woodpecker", "spider"):
                 with self.subTest(visitor=visitor):
                     now.return_value = 0.0
