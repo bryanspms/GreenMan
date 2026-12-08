@@ -79,7 +79,10 @@ flowchart TB
         Markdown[Markdown transcript]
         Reader[Document reader]
         Face[Animated face]
+        Visitors[Visitor animation plugins]
         Speech[Speech player]
+        VisitorAudio[Visitor sound player]
+        VisitorAssets[Visitor WAVs<br/>animation_plugins/audio/]
         Turn[Turn coordinator]
         Policy[Modes, tool policy, and approvals]
         Tools[Workspace and desktop tools]
@@ -96,6 +99,7 @@ flowchart TB
     Data[Local XDG data]
     XDG[XDG Desktop Portal]
     PipeWire[PipeWire]
+    SystemAudio[System audio output]
     Desktop[Linux desktop and installed applications]
 
     User --> UI
@@ -104,8 +108,13 @@ flowchart TB
     UI --> Markdown
     UI --> Turn
     UI --> Face
+    Face --> Visitors
+    Visitors -- sound requests --> VisitorAudio
+    VisitorAudio -- reads --> VisitorAssets
     Turn --> Speech
     Speech -- audio levels --> Face
+    Speech --> SystemAudio
+    VisitorAudio --> SystemAudio
     UI --> Preferences
     Preferences --> UI
     UI -- /remember, /forget, /memories --> Memory
@@ -847,6 +856,8 @@ excerpts from Jidanni's [huamei calls](https://commons.wikimedia.org/wiki/File:U
 
 See the [visitor plugin guide](./VISITOR_PLUGINS.md) for instructions on adding
 or removing plugins, the plugin lifecycle, and a complete Firefly example.
+Built-in plugin modules are in `animation_plugins/`, and all visitor WAV files
+are in `animation_plugins/audio/`.
 
 With a Piper voice, the mouth follows the loudness of the generated audio, so it
 matches the actual speech. With the **System voice** engines (`espeak-ng`,
@@ -941,6 +952,8 @@ model may generate, not a requirement to use the full amount.
 | `document_reader_ui.py` | Collapsible document-reader controls, local folder/collapse preferences, file selection, progress, and synchronized read-aloud behavior |
 | `markdown_text_widget.py` | Markdown rendering in the Tkinter transcript and speech-safe Markdown stripping |
 | `face.py` | Animated eyes, mouth, eyebrows, expressions, loading cues, and audio-driven lip sync |
+| `visitor_plugins.py` | Visitor plugin contract, sound context, and plugin discovery |
+| `animation_plugins/` | Built-in visitor animations and their WAV assets in `audio/` |
 | `speech.py` | Piper and system-speech playback, pause/resume, volume controls, and loudness envelopes |
 | `speech_dispatcher_helper.py` | Speech Dispatcher compatibility helper process |
 | `desktop_applications.py` | Installed desktop-application discovery, matching, and launching |
@@ -953,6 +966,7 @@ model may generate, not a requirement to use the full amount.
 | `tic_tac_toe.py` | In-app tic-tac-toe game |
 | `requirements.txt` | Python runtime and optional feature dependencies |
 | `assets/` | Application images, screenshots, icons, and architecture artwork |
+| `VISITOR_PLUGINS.md` | Guide to adding, removing, and coding visitor plugins |
 | `test_*.py` | Unit and integration coverage for the application and its supporting modules |
 | `DOCUMENT_READER*.md` | Document Reader usage, implementation, and quick-start documentation |
 | `pong.md` | Pong installation, controls, rules, and testing guide |

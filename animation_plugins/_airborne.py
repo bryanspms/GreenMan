@@ -148,53 +148,31 @@ def animate(context: VisitorContext, visitor: str) -> None:
         self._visitor_after = None
         if not self.animations_enabled:
             self.canvas.delete(VISITOR_TAG)
-            self._stop_bird_sound()
-            self._stop_owl_sound()
-            self._stop_bee_sound()
-            self._stop_flutter_sound()
-            self._stop_fly_sound()
             context.finish()
             return
         elapsed = time.monotonic() - started
         if elapsed >= VISITOR_FLIGHT_SECONDS:
             self.canvas.delete(VISITOR_TAG)
-            self._stop_bird_sound()
-            self._stop_owl_sound()
-            self._stop_bee_sound()
-            self._stop_flutter_sound()
-            self._stop_fly_sound()
             context.finish()
             return
-        if (
-            visitor == "bee" and not self._bee_sound_active
-            and self._on_bee_buzz is not None
-        ):
-            self._bee_sound_active = True
-            self._on_bee_buzz()
-        if (
-            visitor == "fly" and not self._fly_sound_active
-            and self._on_fly_buzz is not None
-        ):
-            self._fly_sound_active = True
-            self._on_fly_buzz()
-        if (
-            visitor in ("moth", "butterfly") and not self._flutter_sound_active
-            and self._on_flutter is not None
-        ):
-            self._flutter_sound_active = True
-            self._on_flutter()
+        if visitor in ("bee", "fly", "moth", "butterfly") and not context.sound_active:
+            sound_name = {
+                "bee": "buzz",
+                "fly": "buzz",
+                "moth": "flutter",
+                "butterfly": "flutter",
+            }[visitor]
+            context.play_sound(sound_name)
         if (
             visitor == "bird" and elapsed >= BIRD_TWEET_START_SECONDS
-            and not self._bird_sound_active and self._on_bird_tweet is not None
+            and not context.sound_active
         ):
-            self._bird_sound_active = True
-            self._on_bird_tweet()
+            context.play_sound(random.choice(tuple(context.sounds)))
         if (
             visitor == "owl" and elapsed >= OWL_HOOT_START_SECONDS
-            and not self._owl_sound_active and self._on_owl_hoot is not None
+            and not context.sound_active
         ):
-            self._owl_sound_active = True
-            self._on_owl_hoot()
+            context.play_sound("hoot")
         progress = max(0.0, elapsed / VISITOR_FLIGHT_SECONDS)
         if loop:
             # Pause forward travel midway while completing a closed circle.

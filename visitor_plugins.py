@@ -5,9 +5,10 @@ from __future__ import annotations
 import importlib.util
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Protocol
 
 import tkinter as tk
@@ -22,34 +23,8 @@ class VisitorHost(Protocol):
     scale: float
     animations_enabled: bool
     _visitor_after: str | None
-    _ants_sound_active: bool
-    _bee_sound_active: bool
-    _bird_sound_active: bool
-    _fly_sound_active: bool
-    _flutter_sound_active: bool
-    _owl_sound_active: bool
-    _woodpecker_sound_active: bool
-    _on_ants_march: Callable[[], None] | None
-    _on_bee_buzz: Callable[[], None] | None
-    _on_bird_tweet: Callable[[], None] | None
-    _on_fly_buzz: Callable[[], None] | None
-    _on_flutter: Callable[[], None] | None
-    _on_owl_hoot: Callable[[], None] | None
-    _on_woodpecker_peck: Callable[[], None] | None
-
-    def _stop_ants_sound(self) -> None: ...
-
-    def _stop_bee_sound(self) -> None: ...
-
-    def _stop_bird_sound(self) -> None: ...
-
-    def _stop_fly_sound(self) -> None: ...
-
-    def _stop_flutter_sound(self) -> None: ...
-
-    def _stop_owl_sound(self) -> None: ...
-
-    def _stop_woodpecker_sound(self) -> None: ...
+    _on_visitor_sound: Callable[[Path], None] | None
+    _on_visitor_sound_stop: Callable[[], None] | None
 
 
 @dataclass(frozen=True)
@@ -58,6 +33,7 @@ class VisitorPlugin:
 
     name: str
     start: Callable[[VisitorContext], None]
+    sounds: Mapping[str, Path] = field(default_factory=dict)
 
 
 class VisitorContext:
@@ -67,6 +43,7 @@ class VisitorContext:
         self,
         host: VisitorHost,
         on_finish: Callable[[], None],
+        sounds: Mapping[str, Path] | None = None,
     ) -> None:
         self._host = host
         self.root = host.root
@@ -78,10 +55,34 @@ class VisitorContext:
         self._after_ids: set[str] = set()
         self._finished = False
         self._is_enabled = lambda: host.animations_enabled
+        self.sounds = MappingProxyType(dict(sounds or {}))
+        self._sound_active = False
 
     @property
     def enabled(self) -> bool:
         return self._is_enabled()
+
+    @property
+    def sound_active(self) -> bool:
+        return self._sound_active
+
+    def play_sound(self, name: str) -> None:
+        if self._finished:
+            raise RuntimeError("Cannot play sound for a finished visitor plugin")
+        try:
+            path = self.sounds[name]
+        except KeyError as error:
+            raise KeyError(f"Visitor plugin has no sound named {name!r}") from error
+        if self._host._on_visitor_sound is not None:
+            self._host._on_visitor_sound(path)
+        self._sound_active = True
+
+    def stop_sound(self) -> None:
+        if not self._sound_active:
+            return
+        self._sound_active = False
+        if self._host._on_visitor_sound_stop is not None:
+            self._host._on_visitor_sound_stop()
 
     def after(self, delay_ms: int, callback: Callable[[], None]) -> str:
         if self._finished:
@@ -115,6 +116,7 @@ class VisitorContext:
             if self._host._visitor_after == after_id:
                 self._host._visitor_after = None
         self._after_ids.clear()
+        self.stop_sound()
         if remove_canvas_items:
             self.canvas.delete(self.tag)
 
@@ -138,17 +140,38 @@ def load_visitor_plugins(directory: Path) -> dict[str, VisitorPlugin]:
         sys.modules[module_name] = module
         try:
             spec.loader.exec_module(module)
+            plugin = getattr(module, "PLUGIN", None)
+            if not isinstance(plugin, VisitorPlugin):
+                raise TypeError(
+                    f"{path} must define PLUGIN as a VisitorPlugin instance"
+                )
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", plugin.name):
+                raise ValueError(
+                    f"Invalid visitor plugin name {plugin.name!r} in {path}"
+                )
+            if plugin.name in plugins:
+                raise ValueError(f"Duplicate visitor plugin name: {plugin.name}")
+            if not isinstance(plugin.sounds, Mapping):
+                raise TypeError(f"{path} must define plugin sounds as a mapping")
+            for sound_name, sound_path in plugin.sounds.items():
+                if not isinstance(sound_name, str) or not re.fullmatch(
+                    r"[a-z][a-z0-9_]*", sound_name
+                ):
+                    raise ValueError(
+                        f"Invalid sound name {sound_name!r} in visitor plugin {path}"
+                    )
+                if not isinstance(sound_path, Path):
+                    raise TypeError(
+                        f"Sound {sound_name!r} in visitor plugin {path} "
+                        "must be a Path"
+                    )
+                if not sound_path.is_file():
+                    raise FileNotFoundError(
+                        f"Sound {sound_name!r} for visitor plugin {path} "
+                        f"does not exist: {sound_path}"
+                    )
         except Exception:
-            del sys.modules[module_name]
+            sys.modules.pop(module_name, None)
             raise
-        plugin = getattr(module, "PLUGIN", None)
-        if not isinstance(plugin, VisitorPlugin):
-            raise TypeError(
-                f"{path} must define PLUGIN as a VisitorPlugin instance"
-            )
-        if not re.fullmatch(r"[a-z][a-z0-9_]*", plugin.name):
-            raise ValueError(f"Invalid visitor plugin name {plugin.name!r} in {path}")
-        if plugin.name in plugins:
-            raise ValueError(f"Duplicate visitor plugin name: {plugin.name}")
         plugins[plugin.name] = plugin
     return plugins

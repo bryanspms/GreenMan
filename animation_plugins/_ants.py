@@ -61,18 +61,15 @@ def animate(context: VisitorContext) -> None:
         self._visitor_after = None
         if not self.animations_enabled:
             canvas.delete(VISITOR_TAG)
-            self._stop_ants_sound()
             context.finish()
             return
         elapsed = max(0.0, time.monotonic() - started)
         if elapsed >= ANT_TRAVEL_SECONDS:
             canvas.delete(VISITOR_TAG)
-            self._stop_ants_sound()
             context.finish()
             return
-        if not self._ants_sound_active and self._on_ants_march is not None:
-            self._ants_sound_active = True
-            self._on_ants_march()
+        if not context.sound_active:
+            context.play_sound("march")
         lead_y = start_y + direction * distance * elapsed / ANT_TRAVEL_SECONDS
         for index, (legs, abdomen, thorax, head, antennae) in enumerate(ants):
             y = lead_y - direction * index * ANT_SPACING

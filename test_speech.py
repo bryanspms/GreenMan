@@ -33,7 +33,7 @@ class SoundEffectTests(unittest.TestCase):
     def test_fly_buzz_is_distinct_and_lasts_for_the_flight(self) -> None:
         from face import VISITOR_FLIGHT_SECONDS
 
-        path = Path(__file__).parent / "assets" / "fly-buzz.wav"
+        path = Path(__file__).parent / "animation_plugins" / "audio" / "fly-buzz.wav"
         with wave.open(str(path), "rb") as audio:
             self.assertEqual(audio.getnchannels(), 1)
             self.assertEqual(audio.getsampwidth(), 2)
@@ -52,7 +52,7 @@ class SoundEffectTests(unittest.TestCase):
     def test_ant_drumbeat_is_fast_high_and_lasts_for_the_march(self) -> None:
         from face import ANT_TRAVEL_SECONDS
 
-        path = Path(__file__).parent / "assets" / "ants-drum.wav"
+        path = Path(__file__).parent / "animation_plugins" / "audio" / "ants-drum.wav"
         with wave.open(str(path), "rb") as audio:
             self.assertEqual(audio.getnchannels(), 1)
             self.assertEqual(audio.getsampwidth(), 2)
@@ -72,7 +72,7 @@ class SoundEffectTests(unittest.TestCase):
             self.assertGreater(crossings, 25)
 
     def test_flutter_is_soft_and_lasts_for_the_flight(self) -> None:
-        path = Path(__file__).parent / "assets" / "flutter.wav"
+        path = Path(__file__).parent / "animation_plugins" / "audio" / "flutter.wav"
         with wave.open(str(path), "rb") as audio:
             self.assertEqual(audio.getnchannels(), 1)
             self.assertEqual(audio.getsampwidth(), 2)
@@ -94,7 +94,7 @@ class SoundEffectTests(unittest.TestCase):
         self.assertGreater(max(levels), 2 * min(levels))
 
     def test_bee_buzz_is_soft_and_lasts_for_the_flight(self) -> None:
-        path = Path(__file__).parent / "assets" / "bee-buzz.wav"
+        path = Path(__file__).parent / "animation_plugins" / "audio" / "bee-buzz.wav"
         with wave.open(str(path), "rb") as audio:
             self.assertEqual(audio.getnchannels(), 1)
             self.assertEqual(audio.getsampwidth(), 2)
@@ -112,7 +112,12 @@ class SoundEffectTests(unittest.TestCase):
     def test_bird_tweet_clips_are_distinct_short_wavs(self) -> None:
         clips = []
         for number in range(1, 6):
-            path = Path(__file__).parent / "assets" / f"bird-tweet-{number}.wav"
+            path = (
+                Path(__file__).parent
+                / "animation_plugins"
+                / "audio"
+                / f"bird-tweet-{number}.wav"
+            )
             with wave.open(str(path), "rb") as audio:
                 self.assertEqual(audio.getnchannels(), 1)
                 self.assertEqual(audio.getsampwidth(), 2)
@@ -123,7 +128,12 @@ class SoundEffectTests(unittest.TestCase):
         self.assertEqual(len(set(clips)), 5)
 
     def test_woodpecker_clip_matches_peck_animation(self) -> None:
-        path = Path(__file__).parent / "assets" / "woodpecker-peck.wav"
+        path = (
+            Path(__file__).parent
+            / "animation_plugins"
+            / "audio"
+            / "woodpecker-peck.wav"
+        )
         with wave.open(str(path), "rb") as audio:
             self.assertEqual(audio.getnchannels(), 1)
             self.assertEqual(audio.getsampwidth(), 2)

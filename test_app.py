@@ -170,10 +170,13 @@ class EyeLegendIntegrationTests(unittest.TestCase):
             root.after_cancel(agent.face._visitor_after)
             agent.face._visitor_after = None
             agent.face._visitor_choices = ["bee"]
-            with patch.object(agent.visitor_sound, "play") as play:
+            with patch.object(agent.face, "_on_visitor_sound") as play:
                 agent.face.show_next_visitor()
             play.assert_called_once_with(
-                Path(__file__).parent / "assets" / "bee-buzz.wav"
+                Path(__file__).parent
+                / "animation_plugins"
+                / "audio"
+                / "bee-buzz.wav"
             )
 
     def test_moth_and_butterfly_play_flutter_asset(self) -> None:
@@ -195,12 +198,15 @@ class EyeLegendIntegrationTests(unittest.TestCase):
             )
             for visitor in ("moth", "butterfly"):
                 with self.subTest(visitor=visitor), patch.object(
-                    agent.visitor_sound, "play"
-                ) as play:
+                    agent.face, "_on_visitor_sound"
+                ) as play, patch.object(agent.face, "_on_visitor_sound_stop"):
                     agent.face._visitor_choices = [visitor]
                     agent.face.show_next_visitor()
                     play.assert_called_once_with(
-                        Path(__file__).parent / "assets" / "flutter.wav"
+                        Path(__file__).parent
+                        / "animation_plugins"
+                        / "audio"
+                        / "flutter.wav"
                     )
                     agent.face.set_animations(False)
                     agent.face.set_animations(True)
@@ -223,10 +229,13 @@ class EyeLegendIntegrationTests(unittest.TestCase):
                 if agent.face._eye_after is not None else None
             )
             agent.face._visitor_choices = ["ants"]
-            with patch.object(agent.visitor_sound, "play") as play:
+            with patch.object(agent.face, "_on_visitor_sound") as play:
                 agent.face.show_next_visitor()
             play.assert_called_once_with(
-                Path(__file__).parent / "assets" / "ants-drum.wav"
+                Path(__file__).parent
+                / "animation_plugins"
+                / "audio"
+                / "ants-drum.wav"
             )
 
     def test_fly_visitor_plays_buzz_asset(self) -> None:
@@ -247,10 +256,13 @@ class EyeLegendIntegrationTests(unittest.TestCase):
                 if agent.face._eye_after is not None else None
             )
             agent.face._visitor_choices = ["fly"]
-            with patch.object(agent.visitor_sound, "play") as play:
+            with patch.object(agent.face, "_on_visitor_sound") as play:
                 agent.face.show_next_visitor()
             play.assert_called_once_with(
-                Path(__file__).parent / "assets" / "fly-buzz.wav"
+                Path(__file__).parent
+                / "animation_plugins"
+                / "audio"
+                / "fly-buzz.wav"
             )
 
     def test_eye_guide_link_appears_below_title_and_opens_popup(self) -> None:
@@ -580,15 +592,14 @@ class SpeechControlTests(unittest.TestCase):
             "Visitor audio: audio device unavailable"
         )
 
-    def test_bird_tweet_selects_from_five_audio_files(self) -> None:
-        with patch("app.random.choice", side_effect=lambda choices: choices[-1]) as choose:
-            self.agent._play_bird_tweet()
-        choices = choose.call_args.args[0]
+    def test_bird_plugin_declares_five_audio_files(self) -> None:
+        from animation_plugins.bird import PLUGIN
+
+        choices = tuple(PLUGIN.sounds.values())
         self.assertEqual(
             [path.name for path in choices],
             [f"bird-tweet-{number}.wav" for number in range(1, 6)],
         )
-        self.agent.visitor_sound.play.assert_called_once_with(choices[-1])
 
     def test_close_stops_speech_before_destroying_window(self) -> None:
         calls = Mock()

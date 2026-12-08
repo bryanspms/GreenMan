@@ -162,47 +162,16 @@ class GreenManFace:
         parent: tk.Misc,
         colors: Mapping[str, str],
         background: str,
-        on_woodpecker_peck: Callable[[], None] | None = None,
-        on_woodpecker_stop: Callable[[], None] | None = None,
-        on_bird_tweet: Callable[[], None] | None = None,
-        on_bird_stop: Callable[[], None] | None = None,
-        on_owl_hoot: Callable[[], None] | None = None,
-        on_owl_stop: Callable[[], None] | None = None,
-        on_bee_buzz: Callable[[], None] | None = None,
-        on_bee_stop: Callable[[], None] | None = None,
-        on_flutter: Callable[[], None] | None = None,
-        on_flutter_stop: Callable[[], None] | None = None,
-        on_ants_march: Callable[[], None] | None = None,
-        on_ants_stop: Callable[[], None] | None = None,
-        on_fly_buzz: Callable[[], None] | None = None,
-        on_fly_stop: Callable[[], None] | None = None,
+        on_visitor_sound: Callable[[Path], None] | None = None,
+        on_visitor_sound_stop: Callable[[], None] | None = None,
         visitor_plugin_dir: Path | None = None,
     ) -> None:
         self.root = root
         self.colors = colors
         self.scale = FACE_SCALE
         self.background = background
-        self._on_woodpecker_peck = on_woodpecker_peck
-        self._on_woodpecker_stop = on_woodpecker_stop
-        self._woodpecker_sound_active = False
-        self._on_bird_tweet = on_bird_tweet
-        self._on_bird_stop = on_bird_stop
-        self._bird_sound_active = False
-        self._on_owl_hoot = on_owl_hoot
-        self._on_owl_stop = on_owl_stop
-        self._owl_sound_active = False
-        self._on_bee_buzz = on_bee_buzz
-        self._on_bee_stop = on_bee_stop
-        self._bee_sound_active = False
-        self._on_flutter = on_flutter
-        self._on_flutter_stop = on_flutter_stop
-        self._flutter_sound_active = False
-        self._on_ants_march = on_ants_march
-        self._on_ants_stop = on_ants_stop
-        self._ants_sound_active = False
-        self._on_fly_buzz = on_fly_buzz
-        self._on_fly_stop = on_fly_stop
-        self._fly_sound_active = False
+        self._on_visitor_sound = on_visitor_sound
+        self._on_visitor_sound_stop = on_visitor_sound_stop
         self.canvas = tk.Canvas(
             parent,
             width=round(FACE_WIDTH * FACE_SCALE),
@@ -280,57 +249,16 @@ class GreenManFace:
                 self._active_visitor_context = None
             self._schedule_visitor()
 
-        context = VisitorContext(self, on_finish)
+        plugin = self._visitor_plugins[visitor]
+        context = VisitorContext(self, on_finish, plugin.sounds)
         self._active_visitor_context = context
         try:
-            self._visitor_plugins[visitor].start(context)
+            plugin.start(context)
         except Exception:
             context.cancel()
             if self._active_visitor_context is context:
                 self._active_visitor_context = None
             raise
-
-    def _stop_woodpecker_sound(self) -> None:
-        if getattr(self, "_woodpecker_sound_active", False):
-            self._woodpecker_sound_active = False
-            if self._on_woodpecker_stop is not None:
-                self._on_woodpecker_stop()
-
-    def _stop_bird_sound(self) -> None:
-        if getattr(self, "_bird_sound_active", False):
-            self._bird_sound_active = False
-            if self._on_bird_stop is not None:
-                self._on_bird_stop()
-
-    def _stop_owl_sound(self) -> None:
-        if getattr(self, "_owl_sound_active", False):
-            self._owl_sound_active = False
-            if self._on_owl_stop is not None:
-                self._on_owl_stop()
-
-    def _stop_bee_sound(self) -> None:
-        if getattr(self, "_bee_sound_active", False):
-            self._bee_sound_active = False
-            if self._on_bee_stop is not None:
-                self._on_bee_stop()
-
-    def _stop_flutter_sound(self) -> None:
-        if getattr(self, "_flutter_sound_active", False):
-            self._flutter_sound_active = False
-            if self._on_flutter_stop is not None:
-                self._on_flutter_stop()
-
-    def _stop_ants_sound(self) -> None:
-        if getattr(self, "_ants_sound_active", False):
-            self._ants_sound_active = False
-            if self._on_ants_stop is not None:
-                self._on_ants_stop()
-
-    def _stop_fly_sound(self) -> None:
-        if getattr(self, "_fly_sound_active", False):
-            self._fly_sound_active = False
-            if self._on_fly_stop is not None:
-                self._on_fly_stop()
 
     def _on_canvas_destroy(self, event: tk.Event) -> None:
         if event.widget is self.canvas:
@@ -341,13 +269,6 @@ class GreenManFace:
             if self._visitor_after is not None:
                 self.root.after_cancel(self._visitor_after)
                 self._visitor_after = None
-            self._stop_woodpecker_sound()
-            self._stop_bird_sound()
-            self._stop_owl_sound()
-            self._stop_bee_sound()
-            self._stop_flutter_sound()
-            self._stop_ants_sound()
-            self._stop_fly_sound()
 
     def start_speaking(
         self, envelope: list[float] | None, window_seconds: float = 0.04
@@ -436,13 +357,6 @@ class GreenManFace:
             if active_context is not None:
                 active_context.cancel()
                 self._active_visitor_context = None
-            self._stop_woodpecker_sound()
-            self._stop_bird_sound()
-            self._stop_owl_sound()
-            self._stop_bee_sound()
-            self._stop_flutter_sound()
-            self._stop_ants_sound()
-            self._stop_fly_sound()
             if hasattr(self, "_visitor_after"):
                 if self._visitor_after is not None:
                     self.root.after_cancel(self._visitor_after)

@@ -63,24 +63,20 @@ def animate(context: VisitorContext) -> None:
         self._visitor_after = None
         if not self.animations_enabled:
             canvas.delete(VISITOR_TAG)
-            self._stop_woodpecker_sound()
             context.finish()
             return
         elapsed = max(0.0, time.monotonic() - started)
         if elapsed >= duration:
             canvas.delete(VISITOR_TAG)
-            self._stop_woodpecker_sound()
             context.finish()
             return
         flying = elapsed < WOODPECKER_FLIGHT_SECONDS or (
             elapsed >= WOODPECKER_FLIGHT_SECONDS + WOODPECKER_PECK_SECONDS
         )
-        if not flying and not self._woodpecker_sound_active:
-            if self._on_woodpecker_peck is not None:
-                self._woodpecker_sound_active = True
-                self._on_woodpecker_peck()
+        if not flying and not context.sound_active:
+            context.play_sound("peck")
         elif flying:
-            self._stop_woodpecker_sound()
+            context.stop_sound()
         if elapsed < WOODPECKER_FLIGHT_SECONDS:
             progress = elapsed / WOODPECKER_FLIGHT_SECONDS
             x = start_x + (landing_x - start_x) * progress

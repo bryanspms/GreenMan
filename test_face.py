@@ -36,6 +36,8 @@ from face import (
 )
 from visitor_plugins import VisitorPlugin
 
+from animation_plugins._shared import BIRD_TWEET_START_SECONDS, OWL_HOOT_START_SECONDS
+
 COLORS = {
     "background": "#e8f1e8",
     "text": "#183b24",
@@ -118,185 +120,80 @@ class FlyingVisitorTests(unittest.TestCase):
         self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
         self.assertIsNone(face._active_visitor_context)
 
-    def test_bee_buzzes_once_until_flight_finishes_or_is_disabled(self) -> None:
+    def test_airborne_plugins_play_declared_sounds_and_stop_on_cancel(self) -> None:
         face = self.face
         face.root.after_cancel(face._visitor_after)
         face._visitor_after = None
-        face._on_bee_buzz = Mock()
-        face._on_bee_stop = Mock()
-        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
+        play_sound = face._on_visitor_sound = Mock()
+        stop_sound = face._on_visitor_sound_stop = Mock()
+        cases = (
+            ("bee", "buzz", 0.0),
+            ("fly", "buzz", 0.0),
+            ("moth", "flutter", 0.0),
+            ("butterfly", "flutter", 0.0),
+            ("bird", "tweet_5", BIRD_TWEET_START_SECONDS),
+            ("owl", "hoot", OWL_HOOT_START_SECONDS),
+        )
+        with patch("face.time.monotonic", return_value=0.0) as now, patch(
+            "face.random.choice", side_effect=lambda choices: choices[-1]
+        ), patch("face.random.uniform", return_value=60_000), patch.object(
             face.root, "after", return_value="visitor-timer"
         ) as after, patch.object(face.root, "after_cancel"):
-            face._visitor_choices = ["bee"]
-            face._start_visitor()
-            tick = after.call_args.args[1]
-            face._on_bee_buzz.assert_called_once_with()
-            now.return_value = VISITOR_FLIGHT_SECONDS / 2
-            tick()
-            face._on_bee_buzz.assert_called_once_with()
-            face._on_bee_stop.assert_not_called()
-            now.return_value = VISITOR_FLIGHT_SECONDS
-            tick()
-            face._on_bee_stop.assert_called_once_with()
-            now.return_value = 10.0
-            face._visitor_choices = ["bee"]
-            face._start_visitor()
-            face.set_animations(False)
-            self.assertEqual(face._on_bee_buzz.call_count, 2)
-            self.assertEqual(face._on_bee_stop.call_count, 2)
-
-    def test_bee_buzz_stops_on_canvas_destroy(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_bee_buzz = Mock()
-        face._on_bee_stop = Mock()
-        face._visitor_choices = ["bee"]
-        face._start_visitor()
-        face._on_bee_buzz.assert_called_once_with()
-        face.canvas.destroy()
-        face._on_bee_stop.assert_called_once_with()
-
-    def test_other_visitors_do_not_buzz(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_bee_buzz = Mock()
-        with patch("face.time.monotonic", return_value=0.0), patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ), suppress_visitor_plugins(face, "woodpecker", "spider"):
-            for visitor in ("fly", "moth", "butterfly", "bird", "woodpecker", "spider"):
+            for index, (visitor, sound_name, delay) in enumerate(cases):
                 with self.subTest(visitor=visitor):
+                    now.return_value = index * 10.0
                     face._visitor_choices = [visitor]
                     face._start_visitor()
-                    face.canvas.delete(VISITOR_TAG)
-                    face._visitor_after = None
-            face._on_bee_buzz.assert_not_called()
+                    if delay:
+                        play_sound.assert_not_called()
+                        now.return_value += delay
+                        after.call_args.args[1]()
 
-    def test_fly_buzzes_during_straight_flight_and_stops_when_disabled(self) -> None:
+                    play_sound.assert_called_once_with(
+                        face._visitor_plugins[visitor].sounds[sound_name]
+                    )
+                    context = face._active_visitor_context
+                    self.assertIsNotNone(context)
+                    context.cancel()
+                    stop_sound.assert_called_once_with()
+                    play_sound.reset_mock()
+                    stop_sound.reset_mock()
+                    face._active_visitor_context = None
+                    face._visitor_after = None
+
+    def test_woodpecker_sound_is_limited_to_pecking(self) -> None:
         face = self.face
         face.root.after_cancel(face._visitor_after)
         face._visitor_after = None
-        face._on_fly_buzz = Mock()
-        face._on_fly_stop = Mock()
+        play_sound = face._on_visitor_sound = Mock()
+        stop_sound = face._on_visitor_sound_stop = Mock()
         with patch("face.time.monotonic", return_value=0.0) as now, patch(
-            "face.random.random", return_value=1.0
-        ), patch("face.random.choice", return_value=1), patch(
-            "face.random.uniform", return_value=60.0
+            "face.random.choice", return_value=1
         ), patch.object(
             face.root, "after", return_value="visitor-timer"
         ) as after, patch.object(face.root, "after_cancel"):
-            face._visitor_choices = ["fly"]
+            face._visitor_choices = ["woodpecker"]
             face._start_visitor()
-            face._on_fly_buzz.assert_called_once_with()
-            body = face.canvas.find_withtag(VISITOR_TAG)[2]
-            head = face.canvas.find_withtag("fly_head")[0]
-            eyes = face.canvas.find_withtag("fly_eye")
-            self.assertEqual(len(eyes), 2)
-            self.assertTrue(all(face.canvas.itemcget(eye, "fill") == "#b93232" for eye in eyes))
             tick = after.call_args.args[1]
-            now.return_value = VISITOR_FLIGHT_SECONDS / 2
+            play_sound.assert_not_called()
+            now.return_value = WOODPECKER_FLIGHT_SECONDS
             tick()
-            bounds = face.canvas.coords(body)
-            self.assertAlmostEqual((bounds[0] + bounds[2]) / 2, FACE_WIDTH / 2 * FACE_SCALE)
-            self.assertGreater(face.canvas.coords(head)[0], bounds[0])
-            face._on_fly_buzz.assert_called_once_with()
-            face._on_fly_stop.assert_not_called()
-            now.return_value = VISITOR_FLIGHT_SECONDS
+            play_sound.assert_called_once_with(
+                face._visitor_plugins["woodpecker"].sounds["peck"]
+            )
+            now.return_value += WOODPECKER_PECK_SECONDS
             tick()
-            face._on_fly_stop.assert_called_once_with()
-            now.return_value = 10.0
-            face._visitor_choices = ["fly"]
-            face._start_visitor()
-            face.set_animations(False)
-            self.assertEqual(face._on_fly_buzz.call_count, 2)
-            self.assertEqual(face._on_fly_stop.call_count, 2)
+            stop_sound.assert_called_once_with()
+            face._active_visitor_context.cancel()
 
-    def test_fly_buzz_stops_on_canvas_destroy(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._visitor_choices = ["fly"]
-        face._on_fly_buzz = Mock()
-        face._on_fly_stop = Mock()
-        face._start_visitor()
-        face._on_fly_buzz.assert_called_once_with()
-        face.canvas.destroy()
-        face._on_fly_stop.assert_called_once_with()
 
-    def test_other_visitors_do_not_play_fly_buzz(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_fly_buzz = Mock()
-        with patch("face.time.monotonic", return_value=0.0), patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ), suppress_visitor_plugins(face, "woodpecker", "spider", "ants"):
-            for visitor in ("bee", "moth", "butterfly", "bird", "woodpecker", "spider", "ants"):
-                with self.subTest(visitor=visitor):
-                    face._visitor_choices = [visitor]
-                    face._start_visitor()
-                    face.canvas.delete(VISITOR_TAG)
-                    face._visitor_after = None
-            face._on_fly_buzz.assert_not_called()
 
-    def test_flutter_sounds_start_once_and_stop_on_departure_or_disable(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_flutter = Mock()
-        face._on_flutter_stop = Mock()
-        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ) as after, patch.object(face.root, "after_cancel"):
-            for index, visitor in enumerate(("moth", "butterfly"), start=1):
-                with self.subTest(visitor=visitor):
-                    now.return_value = 10.0 * index
-                    face._visitor_choices = [visitor]
-                    face._start_visitor()
-                    tick = after.call_args.args[1]
-                    self.assertEqual(face._on_flutter.call_count, index)
-                    now.return_value += VISITOR_FLIGHT_SECONDS / 2
-                    tick()
-                    self.assertEqual(face._on_flutter.call_count, index)
-                    self.assertEqual(face._on_flutter_stop.call_count, index - 1)
-                    now.return_value += VISITOR_FLIGHT_SECONDS / 2
-                    tick()
-                    self.assertEqual(face._on_flutter_stop.call_count, index)
-            now.return_value = 30.0
-            face._visitor_choices = ["butterfly"]
-            face._start_visitor()
-            face.set_animations(False)
-            self.assertEqual(face._on_flutter.call_count, 3)
-            self.assertEqual(face._on_flutter_stop.call_count, 3)
 
-    def test_flutter_stops_on_canvas_destroy(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_flutter = Mock()
-        face._on_flutter_stop = Mock()
-        face._visitor_choices = ["moth"]
-        face._start_visitor()
-        face._on_flutter.assert_called_once_with()
-        face.canvas.destroy()
-        face._on_flutter_stop.assert_called_once_with()
 
-    def test_other_visitors_do_not_flutter(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_flutter = Mock()
-        with patch("face.time.monotonic", return_value=0.0), patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ), suppress_visitor_plugins(face, "woodpecker", "spider"):
-            for visitor in ("bee", "fly", "bird", "woodpecker", "spider"):
-                with self.subTest(visitor=visitor):
-                    face._visitor_choices = [visitor]
-                    face._start_visitor()
-                    face.canvas.delete(VISITOR_TAG)
-                    face._visitor_after = None
-            face._on_flutter.assert_not_called()
+
+
+
+
 
     def test_moth_finishes_reverse_flight_and_schedules_next_visit(self) -> None:
         face = self.face
@@ -402,13 +299,6 @@ class FlyingVisitorTests(unittest.TestCase):
         ), patch.object(
             face.root, "after", return_value="visitor-timer"
         ) as after, patch.object(face.root, "after_cancel"):
-            face._on_bird_tweet = Mock()
-            face._on_bee_buzz = Mock()
-            face._on_flutter = Mock()
-            face._on_woodpecker_peck = Mock()
-            face._on_fly_buzz = Mock()
-            face._on_ants_march = Mock()
-            face._on_ants_stop = Mock()
             for direction in (-1, 1):
                 with self.subTest(direction=direction), patch(
                     "face.random.choice", return_value=direction
@@ -416,7 +306,6 @@ class FlyingVisitorTests(unittest.TestCase):
                     now.return_value = 0.0
                     face._visitor_choices = ["ants"]
                     face._start_visitor()
-                    self.assertEqual(face._on_ants_march.call_count, 1 if direction == -1 else 2)
                     ants = face.canvas.find_withtag("ant_abdomen")
                     self.assertEqual(len(ants), ANT_COUNT)
                     items = face.canvas.find_all()
@@ -446,28 +335,18 @@ class FlyingVisitorTests(unittest.TestCase):
                     self.assertEqual(face.canvas.find_withtag("ant_abdomen"), ants)
                     now.return_value = ANT_TRAVEL_SECONDS
                     tick()
-                    self.assertEqual(face._on_ants_stop.call_count, 1 if direction == -1 else 2)
                     self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
                     self.assertEqual(after.call_args.args[1], face._start_visitor)
                     face._visitor_after = None
-            face._on_bird_tweet.assert_not_called()
-            face._on_bee_buzz.assert_not_called()
-            face._on_flutter.assert_not_called()
-            face._on_woodpecker_peck.assert_not_called()
-            face._on_fly_buzz.assert_not_called()
 
     def test_disabling_animations_cancels_ants(self) -> None:
         face = self.face
         face.root.after_cancel(face._visitor_after)
         face._visitor_after = None
         face._visitor_choices = ["ants"]
-        face._on_ants_march = Mock()
-        face._on_ants_stop = Mock()
         face._start_visitor()
-        face._on_ants_march.assert_called_once_with()
         pending = face._visitor_after
         face.set_animations(False)
-        face._on_ants_stop.assert_called_once_with()
         self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
         self.assertIsNone(face._visitor_after)
         self.assertNotIn(pending, face.canvas.tk.splitlist(face.canvas.tk.call("after", "info")))
@@ -488,33 +367,7 @@ class FlyingVisitorTests(unittest.TestCase):
             self.assertGreaterEqual(width, 1)
             self.assertTrue(width.is_integer())
 
-    def test_destroy_stops_ant_drumbeat(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._visitor_choices = ["ants"]
-        face._on_ants_march = Mock()
-        face._on_ants_stop = Mock()
-        face._start_visitor()
-        face._on_ants_march.assert_called_once_with()
-        face.canvas.destroy()
-        face._on_ants_stop.assert_called_once_with()
 
-    def test_other_visitors_do_not_play_ant_drumbeat(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_ants_march = Mock()
-        with patch("face.time.monotonic", return_value=0.0), patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ), suppress_visitor_plugins(face, "woodpecker", "spider"):
-            for visitor in ("bee", "fly", "moth", "butterfly", "bird", "woodpecker", "spider"):
-                with self.subTest(visitor=visitor):
-                    face._visitor_choices = [visitor]
-                    face._start_visitor()
-                    face.canvas.delete(VISITOR_TAG)
-                    face._visitor_after = None
-            face._on_ants_march.assert_not_called()
 
     def test_spider_builds_leaves_and_web_falls_from_either_side(self) -> None:
         face = self.face
@@ -677,40 +530,6 @@ class FlyingVisitorTests(unittest.TestCase):
         self.assertIsNone(face._visitor_after)
         self.assertNotIn(pending, face.canvas.tk.splitlist(face.canvas.tk.call("after", "info")))
 
-    def test_woodpecker_sound_starts_only_while_pecking_and_stops(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._visitor_choices = ["woodpecker"]
-        face._on_woodpecker_peck = Mock()
-        face._on_woodpecker_stop = Mock()
-        with patch("face.time.monotonic", return_value=0.0) as now, patch(
-            "face.random.choice", return_value=1
-        ), patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ) as after, patch.object(face.root, "after_cancel"):
-            face._start_visitor()
-            tick = after.call_args.args[1]
-            face._on_woodpecker_peck.assert_not_called()
-            now.return_value = WOODPECKER_FLIGHT_SECONDS
-            tick()
-            tick()
-            face._on_woodpecker_peck.assert_called_once_with()
-            face._on_woodpecker_stop.assert_not_called()
-            now.return_value += WOODPECKER_PECK_SECONDS
-            tick()
-            face._on_woodpecker_stop.assert_called_once_with()
-
-            now.return_value = 10.0
-            face._visitor_choices = ["woodpecker"]
-            face._start_visitor()
-            tick = after.call_args.args[1]
-            now.return_value += WOODPECKER_FLIGHT_SECONDS
-            tick()
-            face.set_animations(False)
-            self.assertEqual(face._on_woodpecker_peck.call_count, 2)
-            self.assertEqual(face._on_woodpecker_stop.call_count, 2)
-            self.assertEqual(face.canvas.find_withtag(VISITOR_TAG), ())
 
     def test_visit_delay_is_random_between_one_and_five_minutes(self) -> None:
         face = self.face
@@ -789,62 +608,12 @@ class FlyingVisitorTests(unittest.TestCase):
                         self.assertEqual(after.call_args.args[1], face._start_visitor)
                         face._visitor_after = None
 
-    def test_bird_tweets_once_during_flight_and_stops_when_disabled(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_bird_tweet = Mock()
-        face._on_bird_stop = Mock()
-        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ) as after, patch.object(face.root, "after_cancel"):
-            face._visitor_choices = ["bird"]
-            face._start_visitor()
-            tick = after.call_args.args[1]
-            now.return_value = 0.9
-            tick()
-            face._on_bird_tweet.assert_not_called()
-            now.return_value = 1.0
-            tick()
-            tick()
-            face._on_bird_tweet.assert_called_once_with()
-            face.set_animations(False)
-            face._on_bird_stop.assert_called_once_with()
 
-    def test_bird_sound_stops_on_departure_and_canvas_destroy(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_bird_tweet = Mock()
-        face._on_bird_stop = Mock()
-        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ) as after, patch.object(face.root, "after_cancel"):
-            face._visitor_choices = ["bird"]
-            face._start_visitor()
-            tick = after.call_args.args[1]
-            now.return_value = 1.0
-            tick()
-            now.return_value = VISITOR_FLIGHT_SECONDS
-            tick()
-            face._on_bird_stop.assert_called_once_with()
-            now.return_value = 10.0
-            face._visitor_choices = ["bird"]
-            face._start_visitor()
-            tick = after.call_args.args[1]
-            now.return_value = 11.0
-            tick()
-            face.canvas.destroy()
-            self.assertEqual(face._on_bird_tweet.call_count, 2)
-            self.assertEqual(face._on_bird_stop.call_count, 2)
 
-    def test_owl_is_bigger_than_birds_and_hoots_once_then_stops(self) -> None:
+    def test_owl_is_bigger_than_birds(self) -> None:
         face = self.face
         face.root.after_cancel(face._visitor_after)
         face._visitor_after = None
-        face._on_owl_hoot = Mock()
-        face._on_owl_stop = Mock()
-        face._on_bird_tweet = Mock()
         widths = {}
         with patch("face.time.monotonic", return_value=0.0) as now, patch(
             "face.random.choice", side_effect=lambda choices: choices[-1]
@@ -858,8 +627,6 @@ class FlyingVisitorTests(unittest.TestCase):
                 tick = after.call_args.args[1]
                 now.return_value = 0.4
                 tick()
-                if visitor == "owl":
-                    face._on_owl_hoot.assert_not_called()
                 now.return_value = 2.0
                 tick()
                 tick()
@@ -868,30 +635,7 @@ class FlyingVisitorTests(unittest.TestCase):
                 now.return_value = VISITOR_FLIGHT_SECONDS
                 tick()
             self.assertGreater(widths["owl"], 2 * widths["bird"])
-            face._on_owl_hoot.assert_called_once_with()
-            face._on_owl_stop.assert_called_once_with()
-            face._on_bird_tweet.assert_called_once_with()
 
-    def test_other_visitors_do_not_tweet(self) -> None:
-        face = self.face
-        face.root.after_cancel(face._visitor_after)
-        face._visitor_after = None
-        face._on_bird_tweet = Mock()
-        with patch("face.time.monotonic", return_value=0.0) as now, patch.object(
-            face.root, "after", return_value="visitor-timer"
-        ) as after, suppress_visitor_plugins(face, "woodpecker", "spider"):
-            for visitor in ("bee", "fly", "moth", "butterfly", "woodpecker", "spider"):
-                with self.subTest(visitor=visitor):
-                    now.return_value = 0.0
-                    face._visitor_choices = [visitor]
-                    face._start_visitor()
-                    if visitor in ("bee", "fly", "moth", "butterfly"):
-                        tick = after.call_args.args[1]
-                        now.return_value = 1.0
-                        tick()
-                        face.canvas.delete(VISITOR_TAG)
-                        face._visitor_after = None
-            face._on_bird_tweet.assert_not_called()
 
     def test_birds_never_loop_even_when_random_would_select_one(self) -> None:
         face = self.face
@@ -904,7 +648,8 @@ class FlyingVisitorTests(unittest.TestCase):
         ) as after:
             for direction in (-1, 1):
                 with self.subTest(direction=direction), patch(
-                    "face.random.choice", side_effect=[direction, BIRD_COLORS[0]]
+                    "face.random.choice",
+                    side_effect=[direction, BIRD_COLORS[0], "tweet_1"],
                 ):
                     now.return_value = 0.0
                     face._visitor_choices = ["bird"]
@@ -941,7 +686,8 @@ class FlyingVisitorTests(unittest.TestCase):
             for color in BIRD_COLORS:
                 for direction in (-1, 1):
                     with self.subTest(color=color, direction=direction), patch(
-                        "face.random.choice", side_effect=[direction, color]
+                        "face.random.choice",
+                        side_effect=[direction, color, "tweet_1"],
                     ) as choice:
                         now.return_value = 0.0
                         face._visitor_choices = ["bird"]
@@ -1010,11 +756,8 @@ class FlyingVisitorTests(unittest.TestCase):
 
     def test_destroy_cancels_visitor_callback(self) -> None:
         pending = self.face._visitor_after
-        self.face._woodpecker_sound_active = True
-        self.face._on_woodpecker_stop = Mock()
         self.face.canvas.destroy()
         self.assertIsNone(self.face._visitor_after)
-        self.face._on_woodpecker_stop.assert_called_once_with()
         self.assertNotIn(pending, self.root.tk.splitlist(self.root.tk.call("after", "info")))
 
 

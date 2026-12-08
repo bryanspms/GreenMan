@@ -82,6 +82,35 @@ context provides:
 | `enabled` | Whether face animations are enabled. |
 | `after(milliseconds, callback)` | Schedule a frame; Green Man tracks it for cleanup. |
 | `finish()` | End the visit, cancel scheduled frames, remove tagged items, and schedule the next visitor. |
+| `sounds` | Read-only mapping of sound names to their declared audio paths. |
+| `play_sound(name)` | Play a sound declared by this plugin. |
+| `stop_sound()` | Stop this plugin's active sound. |
+| `sound_active` | Whether this plugin currently has a sound marked active. |
+
+Plugins can bundle audio alongside the module and declare it in `VisitorPlugin`:
+
+```python
+from pathlib import Path
+
+from visitor_plugins import VisitorPlugin
+
+PLUGIN = VisitorPlugin(
+    name="firefly",
+    start=start,
+    sounds={
+        "hum": Path(__file__).resolve().parent / "audio" / "firefly-hum.wav",
+    },
+)
+```
+
+Keep plugin audio files in `animation_plugins/audio/`.
+
+Then call `context.play_sound("hum")` when playback should begin. Green Man
+provides the shared audio player; the plugin chooses when to play or stop its
+own declared sounds. `context.finish()`, cancellation, animation disablement,
+and face destruction stop any active plugin sound automatically. Every sound
+path must exist when plugins are loaded. Sound names use the same lowercase
+naming rules as plugin names.
 
 Tag every canvas item with `context.tag`; otherwise Green Man cannot remove it
 when the animation ends. Use `context.after(...)` rather than `root.after(...)`
@@ -93,16 +122,18 @@ running.
 
 ## Remove or disable a plugin
 
-To remove a plugin, close Green Man and delete its `.py` file from
-`animation_plugins/`, then restart the app. To disable a plugin temporarily,
-move its file outside that directory; Green Man loads every valid `.py` file
-there at startup.
+To remove a plugin, close Green Man and delete its `.py` file and any
+plugin-owned sound files from `animation_plugins/audio/`, then restart the app.
+Keep shared audio files while any plugin still references them. To disable a
+plugin temporarily, move its `.py` file outside `animation_plugins/`; Green Man
+loads every valid `.py` file there at startup.
 
 Built-in visitors are plugins too: `ants.py`, `bee.py`, `bird.py`, `butterfly.py`,
-`fly.py`, `moth.py`, `owl.py`, `spider.py`, and `woodpecker.py`. Files beginning
-with `_` are shared implementation helpers and are not loaded as plugins. If
-removing a built-in, leave shared helpers in place when another plugin still
-uses them.
+`fly.py`, `moth.py`, `owl.py`, `spider.py`, and `woodpecker.py`. Their audio
+files are in `animation_plugins/audio/`; moth and butterfly share the flutter
+sound. Files beginning with `_` are shared implementation helpers and are not
+loaded as plugins. If removing a built-in, leave shared helpers and audio in
+place when another plugin still uses them.
 
 ## Trust and testing
 

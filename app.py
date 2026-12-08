@@ -461,12 +461,6 @@ class DesktopAgent:
         self.face.show_next_visitor()
         return "break"
 
-    def _play_bird_tweet(self) -> None:
-        assets = Path(__file__).parent / "assets"
-        self.visitor_sound.play(random.choice(tuple(
-            assets / f"bird-tweet-{number}.wav" for number in range(1, 6)
-        )))
-
     def _start_sleep(self, _event: tk.Event) -> str:
         self._sleep_shortcut_releases = {"z", "shift", "control"}
         self.face.start_sleep_transition()
@@ -760,32 +754,8 @@ class DesktopAgent:
         brand_row.pack(fill=tk.X, pady=(6, 0))
         self.face = GreenManFace(
             self.root, brand_row, THEME_COLORS, brand_row.cget("bg"),
-            on_woodpecker_peck=lambda: self.visitor_sound.play(
-                Path(__file__).parent / "assets" / "woodpecker-peck.wav"
-            ),
-            on_woodpecker_stop=self.visitor_sound.stop,
-            on_bird_tweet=self._play_bird_tweet,
-            on_bird_stop=self.visitor_sound.stop,
-            on_owl_hoot=lambda: self.visitor_sound.play(
-                Path(__file__).parent / "assets" / "owl-hoot.wav"
-            ),
-            on_owl_stop=self.visitor_sound.stop,
-            on_bee_buzz=lambda: self.visitor_sound.play(
-                Path(__file__).parent / "assets" / "bee-buzz.wav"
-            ),
-            on_bee_stop=self.visitor_sound.stop,
-            on_flutter=lambda: self.visitor_sound.play(
-                Path(__file__).parent / "assets" / "flutter.wav"
-            ),
-            on_flutter_stop=self.visitor_sound.stop,
-            on_ants_march=lambda: self.visitor_sound.play(
-                Path(__file__).parent / "assets" / "ants-drum.wav"
-            ),
-            on_ants_stop=self.visitor_sound.stop,
-            on_fly_buzz=lambda: self.visitor_sound.play(
-                Path(__file__).parent / "assets" / "fly-buzz.wav"
-            ),
-            on_fly_stop=self.visitor_sound.stop,
+            on_visitor_sound=self.visitor_sound.play,
+            on_visitor_sound_stop=self.visitor_sound.stop,
         )
         self.face.canvas.pack(side=tk.LEFT)
         self.face.set_animations(self.animations_enabled.get())
