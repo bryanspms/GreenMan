@@ -66,21 +66,24 @@ The **Sonnet eGPU Breakaway Box 750ex** supports graphics cards up to **312mm x 
 
 ### Step 3: Install Graphics Drivers for Compute
 * **Windows:** Install the current **AMD Software: Adrenalin Edition** driver so the RX 9060 XT is recognized and exposed via Vulkan/compute APIs.
-* **Linux:** Install AMD's `amdgpu` / ROCm packages (`amdgpu-install`) and add your user to the `render` and `video` groups:
+* **Linux:** Install AMD's `amdgpu` / ROCm packages (`amdgpu-install`) and add both you and the `ollama` service user to the `render` and `video` groups:
   ```bash
   sudo usermod -aG render,video $USER
+  sudo usermod -aG render,video ollama
   ```
-  Log out and back in for group permissions to take effect.
+  Log out and back in for group permissions to take effect (then `sudo systemctl restart ollama` so the service picks up the new groups).
 
 ### Step 4: Configure Ollama to Offload to the AMD GPU
 To direct Ollama away from the internal NVIDIA GTX 1070 and use the external AMD card:
 
 1. **Hide the NVIDIA GPU from CUDA detection** by setting `CUDA_VISIBLE_DEVICES=-1`:
-   * **Linux (`systemd` service):** Run `sudo systemctl edit ollama` and add:
+   * **Linux (`systemd` service):** Run `sudo systemctl edit ollama` and add (keep your existing `OLLAMA_MODELS` line if you have one — the file merges, don't delete it):
      ```ini
      [Service]
      Environment="CUDA_VISIBLE_DEVICES=-1"
+     Environment="OLLAMA_MODELS=/mnt/data/ollama/models"
      ```
+     Replace `/mnt/data/ollama/models` with your actual drive path if different.
      Then reload and restart the service:
      ```bash
      sudo systemctl daemon-reload
@@ -94,6 +97,13 @@ To direct Ollama away from the internal NVIDIA GTX 1070 and use the external AMD
      ollama ps
      ```
    * Check that the model loads onto the GPU rather than falling back to CPU-only execution.
+   * Confirm the eGPU is selected (example verified working 09 Dec 2026):
+     ```bash
+     journalctl -u ollama -n 200 --no-pager | grep -i -E 'vulkan.*device|physical|amd|nvidia|intel|9060'
+     # verified output:
+     # llama_prepare_model_devices: using device Vulkan0 (AMD Radeon RX 9060 XT (RADV GFX1200)) (0000:09:00.0) - 16319 MiB free
+     ```
+   * `ollama ps` should show `100% GPU` (e.g. `llama3.1:8b 9.2 GB 100% GPU`), and `rocm-smi` VRAM% should climb while the model is loaded (e.g. `41% -> 54%`). `rocm-smi` GPU% only spikes during generation — 0% when idle is normal.
 
 ---
 
@@ -148,7 +158,7 @@ Best for: C#, Unity APIs, refactors across files, long context.
 Best for: bash, `systemctl`, `rocm-smi`, `ffmpeg`, git — where a bad command hurts.
 * **Primary:** `qwen2.5-coder:14b` — strongest shell + scripting in this size
 * **For planning risky sequences:** `deepseek-r1:14b` or `qwen3:14b`, then review before running
-* Safety pattern: ask for `Explain each command, then list commands in one ```bash block, no `sudo rm -rf`, wait for confirm` and test with `ollama ps` / `journalctl -u ollama` after changes.
+* Safety pattern: ask for an explanation plus one bash block, no `sudo rm -rf`, wait for confirm, and test with `ollama ps` / `journalctl -u ollama` after changes.
 
 ### Quick start set (pull in this order)
 ```bash
