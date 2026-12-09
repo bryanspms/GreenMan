@@ -140,7 +140,7 @@ def animate(context: VisitorContext) -> None:
         place(eye, x + dir_x * 1.4 - 0.8, head_y - 1.4, x + dir_x * 1.4 + 0.8, head_y + 0.2)
 
         if not context.sound_active:
-                    context.play_sound("chatter")
+            context.play_sound("chatter")
                     
         context.after(VISITOR_FRAME_MS, tick)
 

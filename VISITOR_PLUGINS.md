@@ -10,19 +10,26 @@ rotation is shuffled so each visitor runs once per round.
 1. Create a lowercase Python file in `animation_plugins/`, for example
    `firefly.py`. Names must start with a letter and contain only lowercase
    letters, digits, or underscores.
-2. Define a `start(context)` function and export it as a `VisitorPlugin`.
-3. Restart Green Man to load the new module.
+2. Optional: Place any 16-bit PCM `.wav` sound files in
+   `animation_plugins/audio/` (for example `firefly-hum.wav`).
+3. Define a `start(context)` function, call `context.play_sound("<name>")` inside
+   your frame callback when audio should play, and export a `VisitorPlugin` with
+   its `sounds` mapping.
+4. Restart Green Man to load the new module and register its declared audio
+   files.
 
 The plugin name must use the same lowercase naming rules and be unique among
 all loaded plugins, including the built-ins. A duplicate name or invalid plugin
 raises an error during loading.
 
-## Example: Firefly
+## Example: Firefly (with sound)
 
-This example moves a glowing firefly across the face for five seconds:
+This example moves a glowing firefly across the face for five seconds while
+playing a looping hum sound whenever audio is not already active:
 
 ```python
 import math
+from pathlib import Path
 import time
 
 from visitor_plugins import VisitorContext, VisitorPlugin
@@ -52,6 +59,9 @@ def start(context: VisitorContext) -> None:
             context.finish()
             return
 
+        if not context.sound_active:
+            context.play_sound("hum")
+
         x = width * progress
         y = height * 0.48 + height * 0.05 * math.sin(elapsed * 2.7)
         radius = 3.0 + 0.6 * math.sin(elapsed * 8.0)
@@ -64,12 +74,19 @@ def start(context: VisitorContext) -> None:
     tick()
 
 
-PLUGIN = VisitorPlugin(name="firefly", start=start)
+PLUGIN = VisitorPlugin(
+    name="firefly",
+    start=start,
+    sounds={
+        "hum": Path(__file__).resolve().parent / "audio" / "firefly-hum.wav",
+    },
+)
 ```
 
 ## Plugin API and lifecycle
 
-`VisitorPlugin` takes a unique `name` and a `start(context)` callback. The
+`VisitorPlugin` takes a unique `name`, a `start(context)` callback, and an
+optional `sounds` dictionary mapping sound names to `.wav` file paths. The
 context provides:
 
 | Member | Purpose |
@@ -87,30 +104,23 @@ context provides:
 | `stop_sound()` | Stop this plugin's active sound. |
 | `sound_active` | Whether this plugin currently has a sound marked active. |
 
-Plugins can bundle audio alongside the module and declare it in `VisitorPlugin`:
+### Audio rules and troubleshooting
 
-```python
-from pathlib import Path
-
-from visitor_plugins import VisitorPlugin
-
-PLUGIN = VisitorPlugin(
-    name="firefly",
-    start=start,
-    sounds={
-        "hum": Path(__file__).resolve().parent / "audio" / "firefly-hum.wav",
-    },
-)
-```
-
-Keep plugin audio files in `animation_plugins/audio/`.
-
-Then call `context.play_sound("hum")` when playback should begin. Green Man
-provides the shared audio player; the plugin chooses when to play or stop its
-own declared sounds. `context.finish()`, cancellation, animation disablement,
-and face destruction stop any active plugin sound automatically. Every sound
-path must exist when plugins are loaded. Sound names use the same lowercase
-naming rules as plugin names.
+* **Declare `sounds` on `VisitorPlugin`:** `context.play_sound(name)` only plays
+  keys registered in the plugin's `sounds={...}` dictionary.
+* **Guard with `context.sound_active`:** Because `tick()` runs every frame,
+  check `if not context.sound_active:` before calling `context.play_sound(...)`
+  so a new playback does not immediately cancel and restart the active clip on
+  every frame.
+* **Use uncompressed 16-bit PCM `.wav` files:** Keep audio files in
+  `animation_plugins/audio/` encoded as 16-bit PCM WAV (`sampwidth == 2`). If
+  playback fails, Green Man reports the error in the status bar prefixed with
+  `Visitor audio:`.
+* **Automatic cleanup:** Every declared sound path must exist on disk when
+  Green Man loads plugins, and sound names must follow the same lowercase
+  naming rules as plugin names. `context.finish()`, cancellation, animation
+  disablement, and face destruction stop any active plugin sound
+  automatically.
 
 Tag every canvas item with `context.tag`; otherwise Green Man cannot remove it
 when the animation ends. Use `context.after(...)` rather than `root.after(...)`
