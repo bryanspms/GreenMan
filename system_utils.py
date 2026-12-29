@@ -98,6 +98,26 @@ def _parse_gpu_utilization(value: str) -> int | None:
     return utilization if 0 <= utilization <= 100 else None
 
 
+def read_gpu_temperature(sys_root: Path = Path("/sys")) -> int | None:
+    """Read the AMD eGPU (amdgpu) edge temperature in Celsius from sysfs."""
+    drm_root = sys_root / "class" / "drm"
+    if not drm_root.is_dir():
+        return None
+    for card_dir in sorted(drm_root.glob("card[0-9]*")):
+        hwmon_root = card_dir / "device" / "hwmon"
+        if not hwmon_root.is_dir():
+            continue
+        for hwmon_dir in sorted(hwmon_root.glob("hwmon*")):
+            name_file = hwmon_dir / "name"
+            temp_file = hwmon_dir / "temp1_input"
+            try:
+                if name_file.read_text(encoding="utf-8").strip() == "amdgpu":
+                    millidegrees = int(temp_file.read_text(encoding="utf-8").strip())
+                    return millidegrees // 1000
+            except (OSError, ValueError):
+                continue
+    return None
+
 def load_dropped_image(path: Path) -> tuple[str, str]:
     if path.suffix.lower() not in IMAGE_EXTENSIONS:
         extensions = ", ".join(sorted(IMAGE_EXTENSIONS))

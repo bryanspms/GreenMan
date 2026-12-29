@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import re
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
@@ -405,9 +406,9 @@ DESKTOP_COORDINATE_ACTIONS = {"click", "focus_window", "close_window"}
 WORKSPACE_ACTIONS = {"write_file", "write_files", "run_command"}
 MAX_FILE_BYTES = 1_000_000
 MAX_IMAGE_BYTES = 10_000_000
-IMAGE_CONTEXT_TOKENS = 4096
-TEXT_CONTEXT_TOKENS = 16384
-IMAGE_CONTEXT_OPTIONS = (2048, 4096, 8192, 16384, 32768)
+IMAGE_CONTEXT_TOKENS = 8192      # Safe headroom on 16GB VRAM
+TEXT_CONTEXT_TOKENS = 65536      # Matches your Ollama override
+IMAGE_CONTEXT_OPTIONS = (2048, 4096, 8192, 16384, 32768, 65536)
 GREENMAN_IMAGE_CONTEXT_ENV_VAR = "GREENMAN_IMAGE_CONTEXT_TOKENS"
 
 
@@ -445,17 +446,85 @@ def load_image_context_preference(path: Path) -> int:
 
 
 IMAGE_RESPONSE_TOKENS = 4096
-TEXT_RESPONSE_TOKENS = 4096
-TOOL_CALL_RESPONSE_TOKENS = 2048
-FILE_TOOL_CALL_RESPONSE_TOKENS = 8192
-IMAGE_TOOL_CALL_RESPONSE_TOKENS = 1024
-MAX_RESPONSE_CONTINUATIONS = 2
+TEXT_RESPONSE_TOKENS = 8192               # Room for <think> + full answers
+TOOL_CALL_RESPONSE_TOKENS = 4096          # Prevents tool-call truncation
+FILE_TOOL_CALL_RESPONSE_TOKENS = 16384    # Needed for multi-file write_files
+IMAGE_TOOL_CALL_RESPONSE_TOKENS = 4096    # Direct fix for the 349-token reasoning error
+MAX_RESPONSE_CONTINUATIONS = 3            # Helps finish long Godot/Unity projects
 MAX_SCREENSHOT_DIMENSION = 1024
 OLLAMA_REQUEST_TIMEOUT_SECONDS = 180
 OLLAMA_FILE_TOOL_TIMEOUT_SECONDS = 900
 OLLAMA_IMAGE_TOOL_TIMEOUT_SECONDS = 360
 OLLAMA_CAPABILITY_TIMEOUT_SECONDS = 15
 DOUBLE_ENTER_INTERVAL = 1.0
+
+FAST_TOKEN_BUDGET = {
+    "image_response": 2048,
+    "text_response": 4096,
+    "tool_call": 2048,
+    "file_tool_call": 8192,
+    "image_tool_call": 1024,
+}
+
+THINKING_TOKEN_BUDGET = {
+    "image_response": IMAGE_RESPONSE_TOKENS,
+    "text_response": TEXT_RESPONSE_TOKENS,
+    "tool_call": TOOL_CALL_RESPONSE_TOKENS,
+    "file_tool_call": FILE_TOOL_CALL_RESPONSE_TOKENS,
+    "image_tool_call": IMAGE_TOOL_CALL_RESPONSE_TOKENS,
+}
+
+_MODEL_META_CACHE: dict[str, dict] = {}
+
+
+def get_model_thinking_profile(
+    model_name: str, base_url: str = "http://127.0.0.1:11434"
+) -> dict:
+    """Query Ollama /api/show once per model to detect thinking support."""
+    if model_name in _MODEL_META_CACHE:
+        return _MODEL_META_CACHE[model_name]
+
+    req = urllib.request.Request(
+        f"{base_url}/api/show",
+        data=json.dumps({"model": model_name}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(
+            req, timeout=OLLAMA_CAPABILITY_TIMEOUT_SECONDS
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return {"is_thinking": False, "can_disable": True, "lowest_level": False}
+
+    capabilities = data.get("capabilities", [])
+    thinking_meta = data.get("thinking") or {}
+    values = thinking_meta.get("values", [])
+
+    is_thinking = "thinking" in capabilities or (bool(values) and values != [False])
+    can_disable = False in values or not is_thinking
+    lowest_level = False if can_disable else (values[0] if values else True)
+
+    profile = {
+        "is_thinking": is_thinking,
+        "can_disable": can_disable,
+        "lowest_level": lowest_level,
+    }
+    _MODEL_META_CACHE[model_name] = profile
+    return profile
+
+
+def get_token_budget(
+    model_name: str, base_url: str = "http://127.0.0.1:11434"
+) -> dict[str, int]:
+    """Return the appropriate token budget for the active model."""
+    profile = get_model_thinking_profile(model_name, base_url=base_url)
+    if profile["is_thinking"] and not profile["can_disable"]:
+        return THINKING_TOKEN_BUDGET
+    return FAST_TOKEN_BUDGET
+
+
 DESKTOP_CONTROL_INSTRUCTIONS = """In Desktop control mode, do not ask for verbal
 confirmation for an action the user has requested. Use the available desktop tools to
 carry out the request; Green Man will show its own approval dialog before each click or
@@ -531,6 +600,7 @@ QWEN_VL_MODELS = frozenset(
         "qwen3-vl:4b",
         "qwen3-vl:8b",
         "qwen3.5:4b",
+        "qwen3.5:9b",
         "qwen2.5-coder:7b",
     }
 )

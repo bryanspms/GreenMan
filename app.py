@@ -102,6 +102,7 @@ from system_utils import (
     prepare_screenshot,
     prepare_study_screenshot,
     read_cpu_counters,
+    read_gpu_temperature,
     read_system_status as _read_system_status,
     scale_screenshot_coordinates,
     suggested_focus_coordinates,
@@ -119,6 +120,8 @@ from request_policy import (
     split_request_steps,
 )
 from assistant_policy import (
+    get_model_thinking_profile,
+    get_token_budget,
     describe_tool_action,
     APPROVAL_REQUIRED,
     CODING_PROJECT_INSTRUCTIONS,
@@ -3409,6 +3412,7 @@ class DesktopAgent:
             else 0.0
         )
         cpu_temperature, gpu_utilization = read_system_status()
+        gpu_temperature = read_gpu_temperature()
         current_cpu_counters = read_cpu_counters()
         cpu_utilization = calculate_cpu_utilization(
             self.previous_cpu_counters, current_cpu_counters
@@ -3420,11 +3424,15 @@ class DesktopAgent:
         cpu_utilization_text = (
             f"{cpu_utilization}%" if cpu_utilization is not None else "N/A"
         )
+        gpu_temp_text = (
+            f"{gpu_temperature}°C" if gpu_temperature is not None else "N/A"
+        )
         gpu_text = f"{gpu_utilization}%" if gpu_utilization is not None else "N/A"
         self.system_status.set(
             f"Elapsed Time - {format_elapsed_timer(elapsed)} / "
             f"CPU - {cpu_temperature_text} / "
-            f"CPU - {cpu_utilization_text} utilization / GPU - {gpu_text} utilization"
+            f"CPU - {cpu_utilization_text} utilization / "
+            f"GPU - {gpu_temp_text} / {gpu_text} utilization"
         )
 
     def _run_turn(
@@ -3493,6 +3501,8 @@ class DesktopAgent:
             last_verification_path: Path | None = None
             tool_trace: list[str] = []
             previous_blocked_action: tuple[str, str] | None = None
+            previous_write_signature: str | None = None
+            repeated_write_count = 0
             blocked_focus_attempts = 0
             out_of_bounds_focus_attempts = 0
             desktop_action_retry_used = False
@@ -4449,8 +4459,30 @@ class DesktopAgent:
                         if result.startswith("Wrote "):
                             if name == "write_file":
                                 written_paths.append(arguments["path"])
+                                current_sig = json.dumps(
+                                    {"name": name, "path": arguments["path"]}, sort_keys=True
+                                )
                             elif name == "write_files":
-                                written_paths.extend(entry["path"] for entry in arguments["files"])
+                                batch_paths = sorted(entry["path"] for entry in arguments["files"])
+                                written_paths.extend(batch_paths)
+                                current_sig = json.dumps(
+                                    {"name": name, "paths": batch_paths}, sort_keys=True
+                                )
+                            else:
+                                current_sig = None
+
+                            if current_sig is not None and current_sig == previous_write_signature:
+                                repeated_write_count += 1
+                            else:
+                                previous_write_signature = current_sig
+                                repeated_write_count = 0
+
+                            if repeated_write_count >= 1:
+                                result += (
+                                    " STOP: You already wrote these exact file(s) in the previous "
+                                    "step. Do NOT write them again. Move on to the next missing "
+                                    "file or finish the task now."
+                                )
                         if name == "list_windows" and not result.startswith(
                             "Action blocked:"
                         ):
@@ -4836,16 +4868,11 @@ class DesktopAgent:
         messages: list[dict] | None = None,
         tools: list[dict],
     ) -> dict:
-        payload_data = {
-            "model": model,
-            "messages": self.messages if messages is None else messages,
-            "stream": False,
-            "options": {
-                "num_ctx": TEXT_CONTEXT_TOKENS,
-                "num_predict": TEXT_RESPONSE_TOKENS if not tools else TOOL_CALL_RESPONSE_TOKENS,
-            },
-        }
-        request_messages = payload_data["messages"]
+        base_url = api_url.removesuffix("/api/chat").rstrip("/")
+        profile = get_model_thinking_profile(model, base_url=base_url)
+        budget = get_token_budget(model, base_url=base_url)
+
+        request_messages = self.messages if messages is None else messages
         writes_files = any(
             tool.get("function", {}).get("name") in {"write_file", "write_files"}
             for tool in tools
@@ -4854,25 +4881,49 @@ class DesktopAgent:
             isinstance(item, dict) and item.get("images")
             for item in request_messages
         )
-        if model in QWEN_VL_MODELS and has_images:
+
+        # Pick context size and output budget based on task + model profile
+        if has_images:
+            num_ctx = getattr(self, "image_context_tokens", IMAGE_CONTEXT_TOKENS)
+            num_predict = budget["image_tool_call"] if tools else budget["image_response"]
+        elif writes_files:
+            num_ctx = TEXT_CONTEXT_TOKENS
+            num_predict = budget["file_tool_call"]
+        elif tools:
+            num_ctx = TEXT_CONTEXT_TOKENS
+            num_predict = budget["tool_call"]
+        else:
+            num_ctx = TEXT_CONTEXT_TOKENS
+            num_predict = budget["text_response"]
+
+        options: dict = {
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+        }
+        if model in QWEN_VL_MODELS and tools:
+            options["temperature"] = 0.2
+
+        payload_data: dict = {
+            "model": model,
+            "messages": request_messages,
+            "stream": False,
+            "options": options,
+        }
+
+        # Set `think` dynamically so locked thinking models (like qwen3.5:9b)
+        # don't burn a tiny token cap on <think> reasoning
+        if profile["is_thinking"]:
+            if tools and has_images:
+                payload_data["think"] = (
+                    False if profile["can_disable"] else profile["lowest_level"]
+                )
+            elif model in QWEN_VL_MODELS and tools:
+                payload_data["think"] = (
+                    False if profile["can_disable"] else profile["lowest_level"]
+                )
+        elif model in QWEN_VL_MODELS and (has_images or tools):
             payload_data["think"] = False
-            payload_data["options"] = {
-                "num_ctx": getattr(self, "image_context_tokens", IMAGE_CONTEXT_TOKENS),
-                "num_predict": (
-                    IMAGE_TOOL_CALL_RESPONSE_TOKENS if tools else IMAGE_RESPONSE_TOKENS
-                ),
-            }
-            if tools:
-                payload_data["options"]["temperature"] = 0.2
-        elif model in QWEN_VL_MODELS and tools:
-            payload_data["think"] = False
-            payload_data["options"] = {
-                "num_ctx": TEXT_CONTEXT_TOKENS,
-                "num_predict": TOOL_CALL_RESPONSE_TOKENS,
-                "temperature": 0.2,
-            }
-        if writes_files and not has_images:
-            payload_data["options"]["num_predict"] = FILE_TOOL_CALL_RESPONSE_TOKENS
+
         if tools:
             payload_data["tools"] = tools
         request_timeout = (

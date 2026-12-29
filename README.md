@@ -283,6 +283,15 @@ ollama pull qwen3-vl:8b-instruct
 python app.py
 ```
 
+### Run from Visual Studio Code
+
+Open the repository folder in VS Code and complete the setup above first so
+`.venv` exists and has the required packages. The workspace configuration uses
+`.venv/bin/python` and provides a **Run GreenMan** launch profile for
+**Run > Run Without Debugging**. If the profile is not available, make sure
+you opened the repository root and have the Python and Python Debugger
+extensions enabled.
+
 The default model is `llama3.1:8b`. Use a Qwen3-VL `-instruct` model for image
 understanding and desktop control. The regular Qwen3-VL tags are thinking
 variants; Ollama's API `think: false` setting does not disable their thinking.
